@@ -70,6 +70,18 @@ Implemented in `src/sonic-mgmt-framework/rest/`:
 - production currently injects `NewDenyAllAuthorizationGate` because snapshot, bootstrap, audit, and evidence-key deployment sources are not implemented yet;
 - focused test source covers normalization, catalog alignment, subject creation, default deny, Evidence failure, middleware behavior, and preserves the community Process-to-translib regression cases with test-only entry registrations. Tests have not been run.
 
+### gNMI trusted subject and pre-client gate
+
+Implemented in `src/sonic-gnmi`:
+
+- successful password, JWT, or client-certificate authentication records only the successful authentication method; each attempt first clears prior identity state, and Linux/JWT/certificate roles are not treated as product roles;
+- after authentication, Get/Set creates a server-owned gNMI `SubjectContext` from the authenticated username, real NSS UID/GID, random session ID, peer address, fixed issuer, and request correlation ID; disabled authentication, empty users, invalid usernames, and NSS failures fail closed;
+- Get/Set performs backend classification, strict catalog path/field/scope/value normalization, Provider authorization, Evidence/decision correlation checks, and Provider Evidence verification before constructing any data client;
+- native `sonic-db`, DB targets, `OTHERS`, Delete, unregistered paths, non-Ethernet scope, ambiguous list keys, and non-boolean or mixed Set payloads are rejected; an unset production gate resolves to deny-all;
+- after authorization, bare registered Get containers are projected to the exact catalog leaf paths before `NewTranslClient`, so backend output cannot exceed the authorized fields;
+- after all Set items authorize, execution uses a copied request whose boolean values are canonical `JsonIetfVal` `true`/`false`; the authorization digest uses those same canonical bytes;
+- focused test source covers subject construction, catalog alignment, backend rejection, multi-item all-or-nothing normalization, Evidence failures, Get projection, Set execution normalization, and the existing Subscribe rejection. Tests have not been run.
+
 ## Review history
 
 Grok completed the 202505 code-location and bypass review. Its process report is retained at `/tmp/grok-sonic-user-review.md` while this host remains active. Key verified findings:
@@ -88,19 +100,20 @@ Kimi performed earlier fixes to the authorization core but repeatedly failed to 
 
 - `gofmt` was applied to the authorization package.
 - `gofmt` was applied to the RESTCONF work package.
+- `gofmt` was applied to the gNMI Get/Set work package.
 - Parent, `sonic-mgmt-common`, and `sonic-mgmt-framework` `git diff --check` pass.
+- The gNMI work package passes `git diff --check`, including its new files.
 - No build, `go test`, `go vet`, Python test, image build, or device validation has been run.
 
 ## Open implementation work
 
 Recommended order for fresh work packages:
 
-1. gNMI Get/Set trusted subject creation, normalized mapping, Provider gate, Evidence validation, and native/DB rejection.
-2. Klish trusted launcher context, protected Unix socket client/server, command gate, and trusted local REST propagation.
-3. Read-only catalog/bootstrap image assets, container mounts, unified authorization YANG and CONFIG_DB policy loader.
-4. Atomic policy transaction manager and local structured audit sink.
-5. Wire the constructed production Provider into RESTCONF and gNMI after its deployment sources exist.
-6. Remaining business backends, controlled Bash, trusted-Console recovery, and packaging integration.
+1. Klish trusted launcher context, protected Unix socket client/server, command gate, and trusted local REST propagation.
+2. Read-only catalog/bootstrap image assets, container mounts, unified authorization YANG and CONFIG_DB policy loader.
+3. Atomic policy transaction manager and local structured audit sink.
+4. Wire the constructed production Provider into RESTCONF and gNMI after its deployment sources exist.
+5. Remaining business backends, controlled Bash, trusted-Console recovery, and packaging integration.
 
 Cross-cutting open items:
 
@@ -110,15 +123,16 @@ Cross-cutting open items:
 - do not enable `gnmi_translib_write` until Provider covers the complete Set surface and the user separately approves the build configuration change;
 - add actual audit storage, bootstrap deployment path, session registry, recovery component mapping, and package/container installation rules.
 
-## Current worktree
+## Local Git history
 
-Expected task-related changes:
+All completed work is retained on local branch `user-management-p0-codex`; nothing has been pushed:
 
-- `rules/config`
-- `src/sonic-gnmi/gnmi_server/server.go`
-- `src/sonic-mgmt-framework/CLI/clitree/cli-xml/enable_mode.xml`
-- `src/sonic-mgmt-framework/rest/` trusted subject, normalizer, and pre-translib authorization gate changes
-- untracked `src/sonic-mgmt-common/translib/authorization/`
-- this handoff document
+- `sonic-mgmt-common`: `7b2de0a Add P0 unified authorization core`
+- `sonic-gnmi`: `80a473d Reject gNMI Subscribe for user management P0`
+- `sonic-gnmi`: `8314f7c Add gNMI P0 authorization gate`
+- `sonic-mgmt-framework`: `044a2d3 Remove unrestricted Klish system command`
+- `sonic-mgmt-framework`: `3eba2ec Add RESTCONF P0 authorization gate`
+- parent integration: `5c2b26ca1 Start P0 user management authorization integration`
+- parent integration: `0ba348ae4 Integrate RESTCONF P0 authorization gate`
 
-The parent repository reports nested repositories as modified/untracked. Inspect each nested repository directly; do not rely only on the parent diff stat.
+The parent gitlink/handoff update for the gNMI package is the current commit candidate. Preserve untracked `.qoder/`.
