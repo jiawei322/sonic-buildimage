@@ -82,6 +82,17 @@ Implemented in `src/sonic-gnmi`:
 - after all Set items authorize, execution uses a copied request whose boolean values are canonical `JsonIetfVal` `true`/`false`; the authorization digest uses those same canonical bytes;
 - focused test source covers subject construction, catalog alignment, backend rejection, multi-item all-or-nothing normalization, Evidence failures, Get projection, Set execution normalization, and the existing Subscribe rejection. Tests have not been run.
 
+### Klish authorization IPC foundation
+
+Implemented as an intentionally unwired package in `src/sonic-mgmt-framework/klish/authipc/`:
+
+- a versioned, length-prefixed, strict JSON Unix-socket protocol exposes only `authorize` and `verify-evidence`; unknown fields, trailing data, oversized frames, timeouts, and unsupported operations fail closed;
+- clients submit an opaque launcher-issued session handle plus normalized command facts and cannot upload a `SubjectContext`;
+- the server resolves trusted session state through an injected `SessionResolver`, requires a Klish subject, and binds the resolved UID/GID to kernel `SO_PEERCRED` before Provider access;
+- the wrapper calls the common authorization Provider without copying policy logic, fixes caller/entry type server-side, checks allow Decision/Evidence correlation, and requires Provider Evidence verification before an executor can proceed;
+- no socket path, listener ownership, Provider data source, session store, daemon entry point, package installation, login launcher, Actioner integration, or Klish command hook is fabricated. These remain fail-closed deployment work;
+- focused test source covers resolved-subject use, peer mismatch, attempted Subject injection, frame limits, and pre-Provider Evidence binding. Tests have not been run.
+
 ## Review history
 
 Grok completed the 202505 code-location and bypass review. Its process report is retained at `/tmp/grok-sonic-user-review.md` while this host remains active. Key verified findings:
@@ -96,20 +107,24 @@ Grok also completed a read-only final review of the RESTCONF work package. Its h
 
 Kimi performed earlier fixes to the authorization core but repeatedly failed to finish later reviews because of connection, streaming, and model-switch issues. Do not treat the unfinished Kimi review as approval. Qoder's later candidate findings were independently checked by Codex: alleged missing `rawSnapshot`, `recordingAuditSink`, `capabilityIDsToStrings`, and missing scope hashing were false positives; the verified issues listed above were fixed.
 
+For the Klish IPC package, a fresh Grok session spent its turn on analysis and reported completion without creating files or a handoff report; Qoder stopped after document-read approvals without producing its requested inventory. Neither empty result is an implementation or review approval. Codex directly implemented and reviewed the IPC foundation. The exact sonic-cli login launcher, session store, Actioner hook, socket deployment path, and frozen command XML nodes still require a separate evidence-backed work package.
+
 ## Static verification completed
 
 - `gofmt` was applied to the authorization package.
 - `gofmt` was applied to the RESTCONF work package.
 - `gofmt` was applied to the gNMI Get/Set work package.
+- `gofmt` was applied to the Klish authorization IPC package.
 - Parent, `sonic-mgmt-common`, and `sonic-mgmt-framework` `git diff --check` pass.
 - The gNMI work package passes `git diff --check`, including its new files.
+- The Klish authorization IPC package passes `git diff --check`, including its new files.
 - No build, `go test`, `go vet`, Python test, image build, or device validation has been run.
 
 ## Open implementation work
 
 Recommended order for fresh work packages:
 
-1. Klish trusted launcher context, protected Unix socket client/server, command gate, and trusted local REST propagation.
+1. Wire the Klish IPC foundation to a trusted login launcher/session store, protected socket deployment, frozen command hooks, and typed executors.
 2. Read-only catalog/bootstrap image assets, container mounts, unified authorization YANG and CONFIG_DB policy loader.
 3. Atomic policy transaction manager and local structured audit sink.
 4. Wire the constructed production Provider into RESTCONF and gNMI after its deployment sources exist.
@@ -132,6 +147,7 @@ All completed work is retained on local branch `user-management-p0-codex`; nothi
 - `sonic-gnmi`: `8314f7c Add gNMI P0 authorization gate`
 - `sonic-mgmt-framework`: `044a2d3 Remove unrestricted Klish system command`
 - `sonic-mgmt-framework`: `3eba2ec Add RESTCONF P0 authorization gate`
+- `sonic-mgmt-framework`: `0c23c43 Add Klish authorization IPC foundation`
 - parent integration: `5c2b26ca1 Start P0 user management authorization integration`
 - parent integration: `0ba348ae4 Integrate RESTCONF P0 authorization gate`
 
