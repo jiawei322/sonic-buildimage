@@ -49,6 +49,23 @@ The Qoder backup pass additionally fixed:
 - bootstrap lower-bound test semantics per D-P0-46;
 - snapshot concurrency, cache-copy, nil-publish, and deterministic-order test cases.
 
+The bootstrap binding loader is additionally hardened as a strict image-file
+boundary:
+
+- opens once with `O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK`, then performs
+  metadata checks and the bounded read through that same descriptor;
+- accepts only a non-empty regular file of at most 64 KiB, rejects group/world
+  writes and world reads, and rejects symlinks;
+- uses strict single-value JSON decoding with unknown-field rejection;
+- validates the catalog version, canonical local subject ID, built-in unique
+  roles, mandatory `builtin:admin`, and both Console/SSH CLI lower-bound flags;
+- wraps every load/validation failure with `ErrBootstrapUnavailable`, does not
+  cache failures, and continues to return defensive copies after success;
+- focused negative test source covers unsafe file modes/types, oversize input,
+  strict JSON, FIFO handling, role ordering, identity/version/channel
+  mismatches, and retry behavior.
+  These tests have not been run.
+
 ### Closed bypasses
 
 - `src/sonic-mgmt-framework/CLI/clitree/cli-xml/enable_mode.xml`: removed arbitrary `system <linux-cmd>` execution.
@@ -93,6 +110,25 @@ Implemented as an intentionally unwired package in `src/sonic-mgmt-framework/kli
 - no socket path, listener ownership, Provider data source, session store, daemon entry point, package installation, login launcher, Actioner integration, or Klish command hook is fabricated. These remain fail-closed deployment work;
 - focused test source covers resolved-subject use, peer mismatch, attempted Subject injection, frame limits, and pre-Provider Evidence binding. Tests have not been run.
 
+### Klish login-chain evidence and blocker
+
+The exact 202505 launch chain was inspected before attempting further wiring:
+
+- host `/usr/bin/sonic-cli` runs `docker exec -u $(id -u):$(id -g)` into
+  `mgmt-framework /usr/sbin/cli/clish_start` and passes `CLI_USER="$USER"`;
+- container `clish_start` exports that value as `KLISH_CLI_USER`;
+- Actioner `CLI/actioner/cli_client.py` calls localhost REST with only the
+  `sonic-cli` User-Agent, while `REST_API_ROOT` is environment-overridable;
+- the wrapper is manually invoked after login and is not a PAM/sshd trusted
+  launcher, so this chain cannot attest SSH source/PAM service/Console trust or
+  prohibit SSH exec, SFTP, and forwarding.
+
+Consequently, container-only session registration would turn client-controlled
+environment data into product identity. Klish login P0 remains deliberately
+unwired until a separate host login/sshd/device evidence path is frozen. The
+existing IPC package is a fail-closed foundation, not a claim that the login
+chain is complete.
+
 ## Review history
 
 Grok completed the 202505 code-location and bypass review. Its process report is retained at `/tmp/grok-sonic-user-review.md` while this host remains active. Key verified findings:
@@ -109,6 +145,20 @@ Kimi performed earlier fixes to the authorization core but repeatedly failed to 
 
 For the Klish IPC package, a fresh Grok session spent its turn on analysis and reported completion without creating files or a handoff report; Qoder stopped after document-read approvals without producing its requested inventory. Neither empty result is an implementation or review approval. Codex directly implemented and reviewed the IPC foundation. The exact sonic-cli login launcher, session store, Actioner hook, socket deployment path, and frozen command XML nodes still require a separate evidence-backed work package.
 
+The follow-up Grok and Qoder Klish login-chain assignments likewise produced no
+usable report before the work was recovered by Codex. Their empty/incomplete
+results are not review approvals; the evidence and blocker above come from
+direct source inspection.
+
+Grok completed a read-only review of the bootstrap loader hardening at
+`/tmp/grok-bootstrap-hardening-review.md`. Codex independently confirmed and
+fixed its actionable findings before commit: a same-package test helper name
+collision, umask-dependent permission fixtures, blocking FIFO open, missing
+negative boundaries, and the direct `x/sys` dependency declaration. The final
+loader uses nonblocking open before rejecting non-regular files; the focused
+test source now includes FIFO, empty path/file, username, admin-role, and
+channel cases. No tests or compilation were run as part of this review.
+
 ## Static verification completed
 
 - `gofmt` was applied to the authorization package.
@@ -118,6 +168,8 @@ For the Klish IPC package, a fresh Grok session spent its turn on analysis and r
 - Parent, `sonic-mgmt-common`, and `sonic-mgmt-framework` `git diff --check` pass.
 - The gNMI work package passes `git diff --check`, including its new files.
 - The Klish authorization IPC package passes `git diff --check`, including its new files.
+- The bootstrap loader hardening passes `gofmt` and `git diff --check`, including
+  its new focused test source.
 - No build, `go test`, `go vet`, Python test, image build, or device validation has been run.
 
 ## Open implementation work
@@ -140,7 +192,9 @@ Cross-cutting open items:
 
 ## Local Git history
 
-All completed work is retained on local branch `user-management-p0-codex`; nothing has been pushed:
+Completed parent integration work through `c6140155e` is retained on local
+branch `user-management-p0-codex` and pushed to the user's fork at
+`origin/user-management-p0-codex`:
 
 - `sonic-mgmt-common`: `7b2de0a Add P0 unified authorization core`
 - `sonic-gnmi`: `80a473d Reject gNMI Subscribe for user management P0`
@@ -150,7 +204,12 @@ All completed work is retained on local branch `user-management-p0-codex`; nothi
 - `sonic-mgmt-framework`: `0c23c43 Add Klish authorization IPC foundation`
 - parent integration: `5c2b26ca1 Start P0 user management authorization integration`
 - parent integration: `0ba348ae4 Integrate RESTCONF P0 authorization gate`
+- parent integration: `eb210fedc Integrate gNMI P0 authorization gate`
+- parent integration: `95094ae6a Integrate Klish authorization IPC foundation`
+- parent integration: `c6140155e Preserve user management submodule patches`
 
 External repository changes are also exported under `patches/user-management-p0/`, with exact `origin/202505` base commits and SHA-256 checksums in its manifest. This is the portable source of truth for the user's internal tree where these directories are not submodules. Regenerate and commit the relevant patch series whenever a nested repository HEAD changes; never include build output or generated intermediates in that patch commit.
 
-The parent gitlink/handoff update for the gNMI package is the current commit candidate. Preserve untracked `.qoder/`.
+The current commit candidate is the `sonic-mgmt-common` bootstrap loader
+hardening plus its regenerated patch series and this handoff update. Preserve
+untracked `.qoder/`.

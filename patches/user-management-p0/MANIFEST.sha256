@@ -2,8 +2,9 @@
 #
 # sonic-mgmt-common
 # upstream base: bb0e47d3e6eb98a27b386636da91a7bfb4ecefbc (origin/202505)
-# exported head: 7b2de0a091a2fe57d68860a15380436ff3234675
-b387faf110577abcea8b81e7fcbe9788e6f58f3b9e938d3db82fd124a146fccb  sonic-mgmt-common/0001-Add-P0-unified-authorization-core.patch
+# exported head: 55dd954b89b4b4ecee27c3c63f8015f829c169a7
+68166e1af63ffe1433fb19c2796de98b2ebb94b11f917e575074da321884548c  sonic-mgmt-common/0001-Add-P0-unified-authorization-core.patch
+19f07034fb41b8e7bb812e48856499f4db396badddf9aad95e9d5d861b253ed9  sonic-mgmt-common/0002-Harden-bootstrap-binding-loader.patch
 
 # sonic-gnmi
 # upstream base: 9e9223d80b85134186fd256827d16c6e46485b23 (origin/202505)

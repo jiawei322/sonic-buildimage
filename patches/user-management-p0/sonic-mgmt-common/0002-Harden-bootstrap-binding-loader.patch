@@ -1,0 +1,342 @@
+From 55dd954b89b4b4ecee27c3c63f8015f829c169a7 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 13 Aug 2026 15:44:13 +0800
+Subject: [PATCH 2/2] Harden bootstrap binding loader
+
+---
+ go.mod                                        |   2 +-
+ .../authorization_review_test.go              |   2 +-
+ translib/authorization/bootstrap.go           |  90 ++++++++++--
+ .../authorization/bootstrap_hardening_test.go | 136 ++++++++++++++++++
+ 4 files changed, 220 insertions(+), 10 deletions(-)
+ create mode 100644 translib/authorization/bootstrap_hardening_test.go
+
+diff --git a/go.mod b/go.mod
+index 65d97ab..e07dfb3 100644
+--- a/go.mod
++++ b/go.mod
+@@ -16,6 +16,7 @@ require (
+ 	github.com/openconfig/ygot v0.7.1
+ 	github.com/philopon/go-toposort v0.0.0-20170620085441-9be86dbd762f
+ 	github.com/pkg/profile v1.7.0
++	golang.org/x/sys v0.0.0-20211007075335-d3039528d8ac
+ 	golang.org/x/text v0.3.3
+ 	google.golang.org/grpc v1.28.0
+ 	inet.af/netaddr v0.0.0-20230525184311-b8eac61e914a
+@@ -29,7 +30,6 @@ require (
+ 	go4.org/intern v0.0.0-20211027215823-ae77deb06f29 // indirect
+ 	go4.org/unsafe/assume-no-moving-gc v0.0.0-20230525183740-e7c30c78aeb2 // indirect
+ 	golang.org/x/net v0.0.0-20201021035429-f5854403a974 // indirect
+-	golang.org/x/sys v0.0.0-20211007075335-d3039528d8ac // indirect
+ 	google.golang.org/genproto v0.0.0-20200319113533-08878b785e9c // indirect
+ 	google.golang.org/protobuf v1.21.0 // indirect
+ )
+diff --git a/translib/authorization/authorization_review_test.go b/translib/authorization/authorization_review_test.go
+index cf2a1e3..8484d16 100644
+--- a/translib/authorization/authorization_review_test.go
++++ b/translib/authorization/authorization_review_test.go
+@@ -101,7 +101,7 @@ func writeBootstrapFile(t *testing.T) string {
+ 	path := filepath.Join(t.TempDir(), "bootstrap-binding.json")
+ 	content := `{"subject_id":"local|default|admin","username":"admin",` +
+ 		`"default_roles":["builtin:admin"],"console_allowed":true,` +
+-		`"ssh_cli_allowed":true,"source_version":"v1"}`
++		`"ssh_cli_allowed":true,"source_version":"p0-v1"}`
+ 	if err := os.WriteFile(path, []byte(content), 0400); err != nil {
+ 		t.Fatalf("failed to write bootstrap file: %v", err)
+ 	}
+diff --git a/translib/authorization/bootstrap.go b/translib/authorization/bootstrap.go
+index b79548c..ab8fa0b 100644
+--- a/translib/authorization/bootstrap.go
++++ b/translib/authorization/bootstrap.go
+@@ -20,11 +20,16 @@
+ package authorization
+ 
+ import (
++	"bytes"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"os"
++	"strings"
+ 	"sync"
++
++	"golang.org/x/sys/unix"
+ )
+ 
+ // ErrBootstrapUnavailable marks a bootstrap binding load/validation failure.
+@@ -33,6 +38,8 @@ import (
+ // fallback to CONFIG_DB defaults or Linux groups.
+ var ErrBootstrapUnavailable = errors.New("bootstrap binding unavailable")
+ 
++const maxBootstrapBindingBytes int64 = 64 * 1024
++
+ // BootstrapBinding represents the immutable build-time admin binding.
+ // It is the shared source between Provider and recovery components.
+ // The builtin:admin role and Console/SSH CLI channels form an irremovable
+@@ -69,19 +76,58 @@ func (s *BootstrapBindingSource) Load() (*BootstrapBinding, error) {
+ 	if s.binding != nil {
+ 		return s.binding.clone(), nil
+ 	}
++	if strings.TrimSpace(s.filePath) == "" {
++		return nil, fmt.Errorf("%w: file path is required", ErrBootstrapUnavailable)
++	}
+ 
+-	data, err := os.ReadFile(s.filePath)
++	fd, err := unix.Open(s.filePath, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+ 	if err != nil {
+-		return nil, fmt.Errorf("failed to read bootstrap binding: %w", err)
++		return nil, fmt.Errorf("%w: failed to open bootstrap binding: %v", ErrBootstrapUnavailable, err)
++	}
++	file := os.NewFile(uintptr(fd), s.filePath)
++	if file == nil {
++		_ = unix.Close(fd)
++		return nil, fmt.Errorf("%w: failed to create bootstrap file handle", ErrBootstrapUnavailable)
++	}
++	defer file.Close()
++
++	info, err := file.Stat()
++	if err != nil {
++		return nil, fmt.Errorf("%w: failed to inspect bootstrap binding: %v", ErrBootstrapUnavailable, err)
++	}
++	if !info.Mode().IsRegular() {
++		return nil, fmt.Errorf("%w: bootstrap binding must be a regular file", ErrBootstrapUnavailable)
++	}
++	if info.Mode().Perm()&0022 != 0 {
++		return nil, fmt.Errorf("%w: bootstrap binding must not be group or world writable", ErrBootstrapUnavailable)
++	}
++	if info.Mode().Perm()&0004 != 0 {
++		return nil, fmt.Errorf("%w: bootstrap binding must not be world readable", ErrBootstrapUnavailable)
++	}
++	if info.Size() <= 0 || info.Size() > maxBootstrapBindingBytes {
++		return nil, fmt.Errorf("%w: bootstrap binding size is invalid", ErrBootstrapUnavailable)
++	}
++
++	data, err := io.ReadAll(io.LimitReader(file, maxBootstrapBindingBytes+1))
++	if err != nil {
++		return nil, fmt.Errorf("%w: failed to read bootstrap binding: %v", ErrBootstrapUnavailable, err)
++	}
++	if int64(len(data)) != info.Size() || int64(len(data)) > maxBootstrapBindingBytes {
++		return nil, fmt.Errorf("%w: bootstrap binding changed while reading", ErrBootstrapUnavailable)
+ 	}
+ 
+ 	var b BootstrapBinding
+-	if err := json.Unmarshal(data, &b); err != nil {
+-		return nil, fmt.Errorf("failed to parse bootstrap binding: %w", err)
++	decoder := json.NewDecoder(bytes.NewReader(data))
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(&b); err != nil {
++		return nil, fmt.Errorf("%w: failed to parse bootstrap binding: %v", ErrBootstrapUnavailable, err)
++	}
++	if err := requireJSONEOF(decoder); err != nil {
++		return nil, fmt.Errorf("%w: invalid trailing bootstrap data: %v", ErrBootstrapUnavailable, err)
+ 	}
+ 
+ 	if err := s.validate(&b); err != nil {
+-		return nil, fmt.Errorf("invalid bootstrap binding: %w", err)
++		return nil, fmt.Errorf("%w: invalid bootstrap binding: %v", ErrBootstrapUnavailable, err)
+ 	}
+ 
+ 	s.binding = &b
+@@ -89,18 +135,34 @@ func (s *BootstrapBindingSource) Load() (*BootstrapBinding, error) {
+ }
+ 
+ func (s *BootstrapBindingSource) validate(b *BootstrapBinding) error {
+-	if b.SubjectID == "" {
++	if b == nil {
++		return fmt.Errorf("binding is nil")
++	}
++	if strings.TrimSpace(b.SubjectID) == "" {
+ 		return fmt.Errorf("subject_id is required")
+ 	}
+-	if b.Username == "" {
++	if strings.TrimSpace(b.Username) == "" || strings.Contains(b.Username, "|") || b.Username != strings.TrimSpace(b.Username) {
+ 		return fmt.Errorf("username is required")
+ 	}
++	if b.SubjectID != "local|default|"+b.Username {
++		return fmt.Errorf("subject_id must match local default username")
++	}
++	if b.SourceVersion != NewEntryMappingCatalog().Version {
++		return fmt.Errorf("source_version %q is incompatible with catalog", b.SourceVersion)
++	}
+ 
+ 	hasAdmin := false
++	seenRoles := make(map[RoleID]bool, len(b.DefaultRoles))
+ 	for _, r := range b.DefaultRoles {
++		if !IsBuiltinRole(r) {
++			return fmt.Errorf("bootstrap binding contains unknown role %q", r)
++		}
++		if seenRoles[r] {
++			return fmt.Errorf("bootstrap binding contains duplicate role %q", r)
++		}
++		seenRoles[r] = true
+ 		if r == RoleAdmin {
+ 			hasAdmin = true
+-			break
+ 		}
+ 	}
+ 	if !hasAdmin {
+@@ -117,6 +179,18 @@ func (s *BootstrapBindingSource) validate(b *BootstrapBinding) error {
+ 	return nil
+ }
+ 
++func requireJSONEOF(decoder *json.Decoder) error {
++	var trailing interface{}
++	err := decoder.Decode(&trailing)
++	if err == io.EOF {
++		return nil
++	}
++	if err == nil {
++		return fmt.Errorf("multiple JSON values")
++	}
++	return err
++}
++
+ // clone returns a deep copy of the binding so callers cannot mutate cached state.
+ func (b *BootstrapBinding) clone() *BootstrapBinding {
+ 	c := *b
+diff --git a/translib/authorization/bootstrap_hardening_test.go b/translib/authorization/bootstrap_hardening_test.go
+new file mode 100644
+index 0000000..b3ff48d
+--- /dev/null
++++ b/translib/authorization/bootstrap_hardening_test.go
+@@ -0,0 +1,136 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++import (
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"golang.org/x/sys/unix"
++)
++
++func TestBootstrapBindingSourceStrictValidFile(t *testing.T) {
++	path := writeStrictBootstrapFile(t, validBootstrapJSON(), 0600)
++	binding, err := NewBootstrapBindingSource(path).Load()
++	if err != nil {
++		t.Fatalf("Load: %v", err)
++	}
++	if binding.SubjectID != "local|default|admin" || binding.SourceVersion != "p0-v1" {
++		t.Fatalf("binding=%+v", binding)
++	}
++}
++
++func TestBootstrapBindingSourceRejectsUnsafeFiles(t *testing.T) {
++	tests := []struct {
++		name string
++		data string
++		mode os.FileMode
++	}{
++		{"unknown field", strings.TrimSuffix(validBootstrapJSON(), "}") + `,"extra":true}`, 0600},
++		{"trailing object", validBootstrapJSON() + `{}`, 0600},
++		{"world writable", validBootstrapJSON(), 0602},
++		{"group writable", validBootstrapJSON(), 0620},
++		{"world readable", validBootstrapJSON(), 0604},
++		{"subject mismatch", strings.Replace(validBootstrapJSON(), "local|default|admin", "local|default|other", 1), 0600},
++		{"empty username", strings.Replace(validBootstrapJSON(), `"username":"admin"`, `"username":""`, 1), 0600},
++		{"username separator", strings.Replace(validBootstrapJSON(), `"username":"admin"`, `"username":"ad|min"`, 1), 0600},
++		{"version mismatch", strings.Replace(validBootstrapJSON(), `"p0-v1"`, `"p1"`, 1), 0600},
++		{"missing admin", strings.Replace(validBootstrapJSON(), `"builtin:admin"`, `"builtin:operator"`, 1), 0600},
++		{"duplicate role after admin", strings.Replace(validBootstrapJSON(), `"builtin:admin"`, `"builtin:admin","builtin:admin"`, 1), 0600},
++		{"unknown role after admin", strings.Replace(validBootstrapJSON(), `"builtin:admin"`, `"builtin:admin","custom:admin"`, 1), 0600},
++		{"console disabled", strings.Replace(validBootstrapJSON(), `"console_allowed":true`, `"console_allowed":false`, 1), 0600},
++		{"ssh cli disabled", strings.Replace(validBootstrapJSON(), `"ssh_cli_allowed":true`, `"ssh_cli_allowed":false`, 1), 0600},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			path := writeStrictBootstrapFile(t, tc.data, tc.mode)
++			_, err := NewBootstrapBindingSource(path).Load()
++			if err == nil || !errors.Is(err, ErrBootstrapUnavailable) {
++				t.Fatalf("err=%v", err)
++			}
++		})
++	}
++}
++
++func TestBootstrapBindingSourceRejectsNonRegularAndOversized(t *testing.T) {
++	if _, err := NewBootstrapBindingSource("").Load(); err == nil || !errors.Is(err, ErrBootstrapUnavailable) {
++		t.Fatalf("empty path err=%v", err)
++	}
++	if _, err := NewBootstrapBindingSource(" \t").Load(); err == nil || !errors.Is(err, ErrBootstrapUnavailable) {
++		t.Fatalf("whitespace path err=%v", err)
++	}
++	empty := writeStrictBootstrapFile(t, "", 0600)
++	if _, err := NewBootstrapBindingSource(empty).Load(); err == nil || !errors.Is(err, ErrBootstrapUnavailable) {
++		t.Fatalf("empty file err=%v", err)
++	}
++
++	dir := t.TempDir()
++	if _, err := NewBootstrapBindingSource(dir).Load(); err == nil || !errors.Is(err, ErrBootstrapUnavailable) {
++		t.Fatalf("directory err=%v", err)
++	}
++	target := writeStrictBootstrapFile(t, validBootstrapJSON(), 0600)
++	link := filepath.Join(t.TempDir(), "bootstrap-link.json")
++	if err := os.Symlink(target, link); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := NewBootstrapBindingSource(link).Load(); err == nil || !errors.Is(err, ErrBootstrapUnavailable) {
++		t.Fatalf("symlink err=%v", err)
++	}
++	fifo := filepath.Join(t.TempDir(), "bootstrap.fifo")
++	if err := unix.Mkfifo(fifo, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := NewBootstrapBindingSource(fifo).Load(); err == nil || !errors.Is(err, ErrBootstrapUnavailable) {
++		t.Fatalf("fifo err=%v", err)
++	}
++
++	path := filepath.Join(t.TempDir(), "bootstrap.json")
++	if err := os.WriteFile(path, []byte(strings.Repeat("x", int(maxBootstrapBindingBytes)+1)), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := NewBootstrapBindingSource(path).Load(); err == nil || !errors.Is(err, ErrBootstrapUnavailable) {
++		t.Fatalf("oversized err=%v", err)
++	}
++}
++
++func TestBootstrapBindingSourceFailureIsNotCached(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "bootstrap.json")
++	source := NewBootstrapBindingSource(path)
++	if _, err := source.Load(); err == nil {
++		t.Fatal("missing file must fail")
++	}
++	if err := os.WriteFile(path, []byte(validBootstrapJSON()), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := source.Load(); err != nil {
++		t.Fatalf("retry Load: %v", err)
++	}
++}
++
++func writeStrictBootstrapFile(t *testing.T, data string, mode os.FileMode) string {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "bootstrap.json")
++	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Chmod(path, mode); err != nil {
++		t.Fatal(err)
++	}
++	return path
++}
++
++func validBootstrapJSON() string {
++	return `{"subject_id":"local|default|admin","username":"admin","default_roles":["builtin:admin"],"console_allowed":true,"ssh_cli_allowed":true,"source_version":"p0-v1"}`
++}
+-- 
+2.47.3
+
