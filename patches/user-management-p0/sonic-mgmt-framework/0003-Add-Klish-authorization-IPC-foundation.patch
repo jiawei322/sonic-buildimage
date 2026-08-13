@@ -1,0 +1,751 @@
+From 0c23c439b23e2703346702c7e674a43974d6966c Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 13 Aug 2026 14:52:58 +0800
+Subject: [PATCH 3/3] Add Klish authorization IPC foundation
+
+---
+ klish/authipc/client.go      | 115 ++++++++++++++++
+ klish/authipc/protocol.go    |  60 +++++++++
+ klish/authipc/server.go      | 255 +++++++++++++++++++++++++++++++++++
+ klish/authipc/server_test.go | 214 +++++++++++++++++++++++++++++
+ klish/authipc/transport.go   |  56 ++++++++
+ 5 files changed, 700 insertions(+)
+ create mode 100644 klish/authipc/client.go
+ create mode 100644 klish/authipc/protocol.go
+ create mode 100644 klish/authipc/server.go
+ create mode 100644 klish/authipc/server_test.go
+ create mode 100644 klish/authipc/transport.go
+
+diff --git a/klish/authipc/client.go b/klish/authipc/client.go
+new file mode 100644
+index 0000000..8f147e3
+--- /dev/null
++++ b/klish/authipc/client.go
+@@ -0,0 +1,115 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authipc
++
++import (
++	"encoding/binary"
++	"encoding/json"
++	"fmt"
++	"net"
++	"time"
++
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
++)
++
++// Client performs one request per Unix socket connection.
++type Client struct {
++	SocketPath string
++	Timeout    time.Duration
++	MaxBytes   uint32
++	Dial       func(network, address string, timeout time.Duration) (net.Conn, error)
++}
++
++func (c *Client) Authorize(sessionID string, request *authorization.AuthorizationRequest) (*authorization.Decision, error) {
++	if request == nil {
++		return nil, fmt.Errorf("nil authorization request")
++	}
++	response, err := c.exchange(Request{
++		Version: ProtocolVersion, Operation: operationAuthorize, SessionID: sessionID,
++		EntryID: request.EntryID, ProtocolOp: request.ProtocolOp, NormalizedPath: request.NormalizedPath,
++		RequestedFields: append([]string(nil), request.RequestedFields...), Scope: request.Scope,
++		RequestDigest: request.RequestDigest,
++	})
++	if err != nil {
++		return nil, err
++	}
++	if !response.Allowed || response.Decision == nil || response.Decision.Evidence == nil {
++		return nil, fmt.Errorf("authorization denied: %s", response.Reason)
++	}
++	return response.Decision, nil
++}
++
++func (c *Client) VerifyEvidence(sessionID, entryID, scope, requestDigest, policyVersion string, evidence *authorization.Evidence) error {
++	response, err := c.exchange(Request{
++		Version: ProtocolVersion, Operation: operationVerify, SessionID: sessionID,
++		EntryID: entryID, Scope: scope, RequestDigest: requestDigest,
++		PolicyVersion: policyVersion, Evidence: evidence,
++	})
++	if err != nil {
++		return err
++	}
++	if !response.Allowed {
++		return fmt.Errorf("evidence denied: %s", response.Reason)
++	}
++	return nil
++}
++
++func (c *Client) exchange(request Request) (*Response, error) {
++	if c == nil || c.SocketPath == "" {
++		return nil, fmt.Errorf("authorization IPC unavailable")
++	}
++	timeout := c.Timeout
++	if timeout <= 0 {
++		timeout = 5 * time.Second
++	}
++	dial := c.Dial
++	if dial == nil {
++		dial = net.DialTimeout
++	}
++	conn, err := dial("unix", c.SocketPath, timeout)
++	if err != nil {
++		return nil, fmt.Errorf("authorization IPC unavailable")
++	}
++	defer conn.Close()
++	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
++		return nil, err
++	}
++	payload, err := json.Marshal(request)
++	if err != nil {
++		return nil, err
++	}
++	maxBytes := c.MaxBytes
++	if maxBytes == 0 {
++		maxBytes = defaultMaxRequestBytes
++	}
++	if len(payload) == 0 || uint64(len(payload)) > uint64(maxBytes) {
++		return nil, fmt.Errorf("authorization IPC request too large")
++	}
++	var header [4]byte
++	binary.BigEndian.PutUint32(header[:], uint32(len(payload)))
++	if err := writeAll(conn, header[:]); err != nil {
++		return nil, err
++	}
++	if err := writeAll(conn, payload); err != nil {
++		return nil, err
++	}
++	var response Response
++	if err := readFrame(conn, &response, defaultMaxRequestBytes); err != nil {
++		return nil, err
++	}
++	if response.Version != ProtocolVersion {
++		return nil, fmt.Errorf("unsupported authorization IPC response version")
++	}
++	return &response, nil
++}
+diff --git a/klish/authipc/protocol.go b/klish/authipc/protocol.go
+new file mode 100644
+index 0000000..ac80aac
+--- /dev/null
++++ b/klish/authipc/protocol.go
+@@ -0,0 +1,60 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++// Package authipc provides the protected Unix-socket wrapper used by Klish to
++// call the unified authorization Provider. It contains no policy algorithm.
++package authipc
++
++import "github.com/Azure/sonic-mgmt-common/translib/authorization"
++
++const (
++	ProtocolVersion = 1
++	CallerID        = "klish-actioner"
++
++	operationAuthorize = "authorize"
++	operationVerify    = "verify-evidence"
++
++	defaultMaxRequestBytes = 64 * 1024
++)
++
++// Request carries an opaque trusted-session handle plus normalized command
++// facts. SubjectContext is intentionally absent: clients cannot self-report it.
++type Request struct {
++	Version         int                     `json:"version"`
++	Operation       string                  `json:"operation"`
++	SessionID       string                  `json:"session_id"`
++	EntryID         string                  `json:"entry_id,omitempty"`
++	ProtocolOp      string                  `json:"protocol_op,omitempty"`
++	NormalizedPath  string                  `json:"normalized_path,omitempty"`
++	RequestedFields []string                `json:"requested_fields,omitempty"`
++	Scope           string                  `json:"scope,omitempty"`
++	RequestDigest   string                  `json:"request_digest,omitempty"`
++	PolicyVersion   string                  `json:"policy_version,omitempty"`
++	Evidence        *authorization.Evidence `json:"evidence,omitempty"`
++}
++
++// Response contains either a Provider decision or a stable fail-close reason.
++// Internal errors and subject details are never returned over IPC.
++type Response struct {
++	Version  int                      `json:"version"`
++	Allowed  bool                     `json:"allowed"`
++	Reason   authorization.ReasonCode `json:"reason_code"`
++	Decision *authorization.Decision  `json:"decision,omitempty"`
++}
++
++// PeerCredentials are kernel-authenticated Unix peer facts.
++type PeerCredentials struct {
++	PID int32
++	UID uint32
++	GID uint32
++}
+diff --git a/klish/authipc/server.go b/klish/authipc/server.go
+new file mode 100644
+index 0000000..a9fcf88
+--- /dev/null
++++ b/klish/authipc/server.go
+@@ -0,0 +1,255 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authipc
++
++import (
++	"encoding/binary"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"sort"
++	"time"
++
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
++)
++
++// Provider is the exact unified-core surface needed by the IPC wrapper.
++type Provider interface {
++	Authorize(*authorization.AuthorizationRequest) (*authorization.Decision, error)
++	VerifyEvidence(*authorization.Evidence, string, string, string, string, string, string) error
++}
++
++// SessionResolver resolves a launcher-issued opaque handle to server-trusted
++// session state. Implementations must not reconstruct subjects from IPC data.
++type SessionResolver interface {
++	ResolveSession(sessionID string) (*authorization.SubjectContext, error)
++}
++
++type PeerCredentialResolver func(net.Conn) (PeerCredentials, error)
++
++// Server is a thin transport and trust-boundary adapter around Provider.
++type Server struct {
++	Provider        Provider
++	Sessions        SessionResolver
++	PeerCredential  PeerCredentialResolver
++	MaxRequestBytes uint32
++	Timeout         time.Duration
++}
++
++// Serve handles connections from an already-created Unix listener. Socket
++// location, ownership, permissions, lifecycle, and Provider wiring belong to
++// the deployment entry point.
++func (s *Server) Serve(listener net.Listener) error {
++	if listener == nil {
++		return fmt.Errorf("nil listener")
++	}
++	for {
++		conn, err := listener.Accept()
++		if err != nil {
++			return err
++		}
++		go func(accepted net.Conn) {
++			defer accepted.Close()
++			_ = s.HandleConn(accepted)
++		}(conn)
++	}
++}
++
++// HandleConn processes exactly one request and one response.
++func (s *Server) HandleConn(conn net.Conn) error {
++	if conn == nil {
++		return fmt.Errorf("nil connection")
++	}
++	response := Response{Version: ProtocolVersion, Reason: authorization.ReasonProviderUnavailable}
++	if timeout := s.timeout(); timeout > 0 {
++		deadline := time.Now().Add(timeout)
++		if err := conn.SetDeadline(deadline); err != nil {
++			return err
++		}
++	}
++	if s == nil || s.Provider == nil || s.Sessions == nil {
++		return writeResponse(conn, response, defaultMaxRequestBytes)
++	}
++	peerResolver := s.PeerCredential
++	if peerResolver == nil {
++		peerResolver = unixPeerCredentials
++	}
++	peer, err := peerResolver(conn)
++	if err != nil {
++		response.Reason = authorization.ReasonSubjectInvalid
++		return writeResponse(conn, response, defaultMaxRequestBytes)
++	}
++	var request Request
++	if err := readFrame(conn, &request, s.maxBytes()); err != nil {
++		response.Reason = authorization.ReasonEntryNotFound
++		return writeResponse(conn, response, defaultMaxRequestBytes)
++	}
++	response = s.process(&request, peer)
++	return writeResponse(conn, response, defaultMaxRequestBytes)
++}
++
++func (s *Server) process(request *Request, peer PeerCredentials) Response {
++	deny := func(reason authorization.ReasonCode) Response {
++		return Response{Version: ProtocolVersion, Reason: reason}
++	}
++	if request == nil || request.Version != ProtocolVersion || request.SessionID == "" {
++		return deny(authorization.ReasonSubjectInvalid)
++	}
++	subject, err := s.Sessions.ResolveSession(request.SessionID)
++	if err != nil || subject == nil || subject.Validate() != nil {
++		return deny(authorization.ReasonSubjectInvalid)
++	}
++	if subject.EntryType != authorization.EntryTypeKlish || subject.SessionID != request.SessionID ||
++		subject.Realm != "default" || subject.ExtractUsername() != subject.Username ||
++		subject.LocalUID < 0 || subject.LocalGID < 0 || uint32(subject.LocalUID) != peer.UID || uint32(subject.LocalGID) != peer.GID {
++		return deny(authorization.ReasonSubjectInvalid)
++	}
++
++	switch request.Operation {
++	case operationAuthorize:
++		if request.EntryID == "" || request.ProtocolOp == "" || request.NormalizedPath == "" || request.RequestDigest == "" ||
++			request.PolicyVersion != "" || request.Evidence != nil {
++			return deny(authorization.ReasonEntryNotFound)
++		}
++		decision, err := s.Provider.Authorize(&authorization.AuthorizationRequest{
++			Subject: subject, CallerID: CallerID, EntryType: authorization.EntryTypeKlish,
++			EntryID: request.EntryID, ProtocolOp: request.ProtocolOp, NormalizedPath: request.NormalizedPath,
++			RequestedFields: append([]string(nil), request.RequestedFields...), Scope: request.Scope,
++			RequestDigest: request.RequestDigest, CorrelationID: subject.CorrelationID,
++		})
++		if err != nil || decision == nil {
++			return deny(authorization.ReasonProviderUnavailable)
++		}
++		if !decision.Allowed {
++			reason := decision.ReasonCode
++			if reason == "" {
++				reason = authorization.ReasonDefaultDeny
++			}
++			return deny(reason)
++		}
++		if decision.Evidence == nil || decision.CorrelationID != subject.CorrelationID ||
++			decision.Evidence.SubjectID != subject.SubjectID || decision.Evidence.CallerID != CallerID ||
++			decision.Evidence.EntryID != request.EntryID || decision.Evidence.RequestDigest != request.RequestDigest ||
++			decision.Evidence.PolicyVersion != decision.PolicyVersion ||
++			decision.Evidence.ScopeDigest != scopeDigest(decision.Scope) || decision.Scope != request.Scope ||
++			decision.Evidence.CorrelationID != subject.CorrelationID ||
++			!sameStrings(decision.CapabilityIDs, decision.Evidence.CapabilityIDs) {
++			return deny(authorization.ReasonEvidenceInvalid)
++		}
++		return Response{Version: ProtocolVersion, Allowed: true, Decision: decision}
++
++	case operationVerify:
++		if request.EntryID == "" || request.RequestDigest == "" || request.PolicyVersion == "" || request.Evidence == nil ||
++			request.ProtocolOp != "" || request.NormalizedPath != "" || len(request.RequestedFields) != 0 {
++			return deny(authorization.ReasonEvidenceInvalid)
++		}
++		if request.Evidence.SubjectID != subject.SubjectID || request.Evidence.CallerID != CallerID ||
++			request.Evidence.EntryID != request.EntryID || request.Evidence.RequestDigest != request.RequestDigest ||
++			request.Evidence.PolicyVersion != request.PolicyVersion || request.Evidence.CorrelationID != subject.CorrelationID {
++			return deny(authorization.ReasonEvidenceInvalid)
++		}
++		if err := s.Provider.VerifyEvidence(request.Evidence, subject.SubjectID, CallerID, request.EntryID,
++			scopeDigest(request.Scope), request.RequestDigest, request.PolicyVersion); err != nil {
++			return deny(authorization.ReasonEvidenceInvalid)
++		}
++		return Response{Version: ProtocolVersion, Allowed: true}
++	default:
++		return deny(authorization.ReasonEntryNotFound)
++	}
++}
++
++func sameStrings(left, right []string) bool {
++	if len(left) == 0 || len(left) != len(right) {
++		return false
++	}
++	l := append([]string(nil), left...)
++	r := append([]string(nil), right...)
++	sort.Strings(l)
++	sort.Strings(r)
++	for i := range l {
++		if l[i] != r[i] {
++			return false
++		}
++	}
++	return true
++}
++
++func (s *Server) maxBytes() uint32 {
++	if s != nil && s.MaxRequestBytes > 0 {
++		return s.MaxRequestBytes
++	}
++	return defaultMaxRequestBytes
++}
++
++func (s *Server) timeout() time.Duration {
++	if s != nil && s.Timeout > 0 {
++		return s.Timeout
++	}
++	return 5 * time.Second
++}
++
++func readFrame(r io.Reader, value interface{}, maxBytes uint32) error {
++	var header [4]byte
++	if _, err := io.ReadFull(r, header[:]); err != nil {
++		return err
++	}
++	size := binary.BigEndian.Uint32(header[:])
++	if size == 0 || size > maxBytes {
++		return fmt.Errorf("invalid frame size")
++	}
++	payload := make([]byte, size)
++	if _, err := io.ReadFull(r, payload); err != nil {
++		return err
++	}
++	decoder := json.NewDecoder(newSliceReader(payload))
++	decoder.DisallowUnknownFields()
++	if err := decoder.Decode(value); err != nil {
++		return err
++	}
++	if decoder.Decode(&struct{}{}) != io.EOF {
++		return fmt.Errorf("trailing JSON data")
++	}
++	return nil
++}
++
++func writeResponse(w io.Writer, response Response, maxBytes uint32) error {
++	payload, err := json.Marshal(response)
++	if err != nil {
++		return err
++	}
++	if len(payload) == 0 || uint64(len(payload)) > uint64(maxBytes) {
++		return fmt.Errorf("response frame too large")
++	}
++	var header [4]byte
++	binary.BigEndian.PutUint32(header[:], uint32(len(payload)))
++	if err := writeAll(w, header[:]); err != nil {
++		return err
++	}
++	return writeAll(w, payload)
++}
++
++func writeAll(w io.Writer, payload []byte) error {
++	for len(payload) > 0 {
++		written, err := w.Write(payload)
++		if err != nil {
++			return err
++		}
++		if written <= 0 {
++			return io.ErrShortWrite
++		}
++		payload = payload[written:]
++	}
++	return nil
++}
+diff --git a/klish/authipc/server_test.go b/klish/authipc/server_test.go
+new file mode 100644
+index 0000000..91b3da6
+--- /dev/null
++++ b/klish/authipc/server_test.go
+@@ -0,0 +1,214 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authipc
++
++import (
++	"encoding/binary"
++	"encoding/json"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
++)
++
++func TestServerAuthorizeUsesResolvedSubjectAndPeer(t *testing.T) {
++	subject := testSubject()
++	provider := &testProvider{}
++	server := testServer(subject, provider)
++	response := exchangeForTest(t, server, Request{
++		Version: ProtocolVersion, Operation: operationAuthorize, SessionID: subject.SessionID,
++		EntryID: "klish.system.status", ProtocolOp: "read", NormalizedPath: "show system",
++		Scope: "global", RequestDigest: "digest",
++	})
++	if !response.Allowed || response.Decision == nil || response.Decision.Evidence == nil {
++		t.Fatalf("response=%+v", response)
++	}
++	if provider.lastRequest == nil || provider.lastRequest.Subject != subject {
++		t.Fatal("Provider did not receive resolver-owned subject")
++	}
++	if provider.lastRequest.CallerID != CallerID || provider.lastRequest.EntryType != authorization.EntryTypeKlish {
++		t.Fatalf("request=%+v", provider.lastRequest)
++	}
++}
++
++func TestServerRejectsPeerIdentityMismatchBeforeProvider(t *testing.T) {
++	subject := testSubject()
++	provider := &testProvider{}
++	server := testServer(subject, provider)
++	server.PeerCredential = func(net.Conn) (PeerCredentials, error) {
++		return PeerCredentials{UID: uint32(subject.LocalUID + 1), GID: uint32(subject.LocalGID)}, nil
++	}
++	response := exchangeForTest(t, server, Request{Version: ProtocolVersion, Operation: operationAuthorize, SessionID: subject.SessionID})
++	if response.Allowed || response.Reason != authorization.ReasonSubjectInvalid {
++		t.Fatalf("response=%+v", response)
++	}
++	if provider.authorizeCalls != 0 {
++		t.Fatal("untrusted peer reached Provider")
++	}
++}
++
++func TestServerRejectsClientReportedSubjectField(t *testing.T) {
++	server := testServer(testSubject(), &testProvider{})
++	client, peer := net.Pipe()
++	done := make(chan error, 1)
++	go func() { done <- server.HandleConn(peer) }()
++	raw := []byte(`{"version":1,"operation":"authorize","session_id":"session-1","subject":{"username":"forged"}}`)
++	var header [4]byte
++	binary.BigEndian.PutUint32(header[:], uint32(len(raw)))
++	if err := writeAll(client, header[:]); err != nil {
++		t.Fatal(err)
++	}
++	if err := writeAll(client, raw); err != nil {
++		t.Fatal(err)
++	}
++	var response Response
++	if err := readFrame(client, &response, defaultMaxRequestBytes); err != nil {
++		t.Fatal(err)
++	}
++	client.Close()
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++	if response.Reason != authorization.ReasonEntryNotFound {
++		t.Fatalf("response=%+v", response)
++	}
++}
++
++func TestServerRejectsOversizedFrame(t *testing.T) {
++	server := testServer(testSubject(), &testProvider{})
++	server.MaxRequestBytes = 8
++	client, peer := net.Pipe()
++	done := make(chan error, 1)
++	go func() { done <- server.HandleConn(peer) }()
++	var header [4]byte
++	binary.BigEndian.PutUint32(header[:], 9)
++	if err := writeAll(client, header[:]); err != nil {
++		t.Fatal(err)
++	}
++	var response Response
++	if err := readFrame(client, &response, defaultMaxRequestBytes); err != nil {
++		t.Fatal(err)
++	}
++	client.Close()
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++	if response.Allowed || response.Reason != authorization.ReasonEntryNotFound {
++		t.Fatalf("response=%+v", response)
++	}
++}
++
++func TestServerVerifyEvidenceChecksBindingBeforeProvider(t *testing.T) {
++	subject := testSubject()
++	provider := &testProvider{}
++	server := testServer(subject, provider)
++	evidence := testEvidence(subject, "entry", "digest", "policy")
++	evidence.SubjectID = "local|default|mallory"
++	response := exchangeForTest(t, server, Request{
++		Version: ProtocolVersion, Operation: operationVerify, SessionID: subject.SessionID,
++		EntryID: "entry", Scope: "global", RequestDigest: "digest", PolicyVersion: "policy", Evidence: evidence,
++	})
++	if response.Allowed || response.Reason != authorization.ReasonEvidenceInvalid {
++		t.Fatalf("response=%+v", response)
++	}
++	if provider.verifyCalls != 0 {
++		t.Fatal("mismatched Evidence reached Provider verification")
++	}
++}
++
++func testServer(subject *authorization.SubjectContext, provider *testProvider) *Server {
++	return &Server{
++		Provider: provider,
++		Sessions: testSessions{subject: subject},
++		PeerCredential: func(net.Conn) (PeerCredentials, error) {
++			return PeerCredentials{PID: 1, UID: uint32(subject.LocalUID), GID: uint32(subject.LocalGID)}, nil
++		},
++		Timeout: time.Second,
++	}
++}
++
++func exchangeForTest(t *testing.T, server *Server, request Request) Response {
++	t.Helper()
++	client, peer := net.Pipe()
++	done := make(chan error, 1)
++	go func() { done <- server.HandleConn(peer) }()
++	payload, err := json.Marshal(request)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var header [4]byte
++	binary.BigEndian.PutUint32(header[:], uint32(len(payload)))
++	if err := writeAll(client, header[:]); err != nil {
++		t.Fatal(err)
++	}
++	if err := writeAll(client, payload); err != nil {
++		t.Fatal(err)
++	}
++	var response Response
++	if err := readFrame(client, &response, defaultMaxRequestBytes); err != nil {
++		t.Fatal(err)
++	}
++	client.Close()
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++	return response
++}
++
++type testSessions struct{ subject *authorization.SubjectContext }
++
++func (s testSessions) ResolveSession(id string) (*authorization.SubjectContext, error) {
++	if s.subject != nil && id == s.subject.SessionID {
++		return s.subject, nil
++	}
++	return nil, errTest
++}
++
++type testProvider struct {
++	authorizeCalls int
++	verifyCalls    int
++	lastRequest    *authorization.AuthorizationRequest
++}
++
++func (p *testProvider) Authorize(request *authorization.AuthorizationRequest) (*authorization.Decision, error) {
++	p.authorizeCalls++
++	p.lastRequest = request
++	evidence := testEvidence(request.Subject, request.EntryID, request.RequestDigest, "policy")
++	return &authorization.Decision{Allowed: true, CapabilityIDs: []string{"system.status.read"}, Scope: request.Scope,
++		PolicyVersion: "policy", CorrelationID: request.CorrelationID, Evidence: evidence}, nil
++}
++func (p *testProvider) VerifyEvidence(*authorization.Evidence, string, string, string, string, string, string) error {
++	p.verifyCalls++
++	return nil
++}
++
++type testError string
++
++func (e testError) Error() string { return string(e) }
++
++const errTest testError = "test error"
++
++func testSubject() *authorization.SubjectContext {
++	return &authorization.SubjectContext{SubjectID: "local|default|alice", IdentitySource: authorization.IdentitySourceLocal,
++		Realm: "default", Username: "alice", LocalUID: 1000, LocalGID: 1000, AuthenticationMethod: "pam",
++		SessionID: "session-1", CorrelationID: "KLISH-1", EntryType: authorization.EntryTypeKlish,
++		ConsoleTrust: authorization.ConsoleTrustNotConsole, AuthenticatedAt: time.Now().UTC(), Issuer: "trusted-login-launcher"}
++}
++
++func testEvidence(subject *authorization.SubjectContext, entryID, digest, policy string) *authorization.Evidence {
++	return &authorization.Evidence{EvidenceID: "e1", SubjectID: subject.SubjectID, CallerID: CallerID,
++		EntryID: entryID, CapabilityIDs: []string{"system.status.read"}, ScopeDigest: scopeDigest("global"), RequestDigest: digest, PolicyVersion: policy,
++		IssuedAt: time.Now(), ExpiresAt: time.Now().Add(time.Minute), CorrelationID: subject.CorrelationID, IntegrityTag: "test"}
++}
+diff --git a/klish/authipc/transport.go b/klish/authipc/transport.go
+new file mode 100644
+index 0000000..e770a9a
+--- /dev/null
++++ b/klish/authipc/transport.go
+@@ -0,0 +1,56 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authipc
++
++import (
++	"bytes"
++	"crypto/sha256"
++	"encoding/hex"
++	"fmt"
++	"net"
++
++	"golang.org/x/sys/unix"
++)
++
++func newSliceReader(payload []byte) *bytes.Reader { return bytes.NewReader(payload) }
++
++func scopeDigest(scope string) string {
++	digest := sha256.Sum256([]byte(scope))
++	return hex.EncodeToString(digest[:8])
++}
++
++func unixPeerCredentials(conn net.Conn) (PeerCredentials, error) {
++	unixConn, ok := conn.(*net.UnixConn)
++	if !ok {
++		return PeerCredentials{}, fmt.Errorf("not a Unix connection")
++	}
++	raw, err := unixConn.SyscallConn()
++	if err != nil {
++		return PeerCredentials{}, err
++	}
++	var credentials *unix.Ucred
++	var socketErr error
++	if err := raw.Control(func(fd uintptr) {
++		credentials, socketErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
++	}); err != nil {
++		return PeerCredentials{}, err
++	}
++	if socketErr != nil || credentials == nil {
++		if socketErr != nil {
++			return PeerCredentials{}, fmt.Errorf("read Unix peer credentials: %w", socketErr)
++		}
++		return PeerCredentials{}, fmt.Errorf("Unix peer credentials unavailable")
++	}
++	return PeerCredentials{PID: credentials.Pid, UID: credentials.Uid, GID: credentials.Gid}, nil
++}
+-- 
+2.47.3
+

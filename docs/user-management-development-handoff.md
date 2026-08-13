@@ -151,4 +151,6 @@ All completed work is retained on local branch `user-management-p0-codex`; nothi
 - parent integration: `5c2b26ca1 Start P0 user management authorization integration`
 - parent integration: `0ba348ae4 Integrate RESTCONF P0 authorization gate`
 
+External repository changes are also exported under `patches/user-management-p0/`, with exact `origin/202505` base commits and SHA-256 checksums in its manifest. This is the portable source of truth for the user's internal tree where these directories are not submodules. Regenerate and commit the relevant patch series whenever a nested repository HEAD changes; never include build output or generated intermediates in that patch commit.
+
 The parent gitlink/handoff update for the gNMI package is the current commit candidate. Preserve untracked `.qoder/`.

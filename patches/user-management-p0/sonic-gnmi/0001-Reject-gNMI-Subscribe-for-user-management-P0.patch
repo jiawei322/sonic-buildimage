@@ -1,0 +1,73 @@
+From 80a473df4c6c181202e13d34201b7fb82633e4ec Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 13 Aug 2026 13:46:52 +0800
+Subject: [PATCH 1/2] Reject gNMI Subscribe for user management P0
+
+---
+ gnmi_server/server.go | 43 +++----------------------------------------
+ 1 file changed, 3 insertions(+), 40 deletions(-)
+
+diff --git a/gnmi_server/server.go b/gnmi_server/server.go
+index 9878319..02c5966 100644
+--- a/gnmi_server/server.go
++++ b/gnmi_server/server.go
+@@ -29,7 +29,6 @@ import (
+ 	"golang.org/x/net/context"
+ 	"google.golang.org/grpc"
+ 	"google.golang.org/grpc/codes"
+-	"google.golang.org/grpc/peer"
+ 	"google.golang.org/grpc/reflection"
+ 	"google.golang.org/grpc/status"
+ )
+@@ -339,45 +338,9 @@ func authenticate(config *Config, ctx context.Context, target string, writeAcces
+ 
+ // Subscribe implements the gNMI Subscribe RPC.
+ func (s *Server) Subscribe(stream gnmipb.GNMI_SubscribeServer) error {
+-	ctx := stream.Context()
+-	pr, ok := peer.FromContext(ctx)
+-	if !ok {
+-		return grpc.Errorf(codes.InvalidArgument, "failed to get peer from ctx")
+-		//return fmt.Errorf("failed to get peer from ctx")
+-	}
+-	if pr.Addr == net.Addr(nil) {
+-		return grpc.Errorf(codes.InvalidArgument, "failed to get peer address")
+-	}
+-
+-	/* TODO: authorize the user
+-	msg, ok := credentials.AuthorizeUser(ctx)
+-	if !ok {
+-		log.Infof("denied a Set request: %v", msg)
+-		return nil, status.Error(codes.PermissionDenied, msg)
+-	}
+-	*/
+-
+-	c := NewClient(pr.Addr)
+-
+-	c.setLogLevel(s.config.LogLevel)
+-	c.setConnectionManager(s.config.Threshold)
+-
+-	s.cMu.Lock()
+-	if oc, ok := s.clients[c.String()]; ok {
+-		log.V(2).Infof("Delete duplicate client %s", oc)
+-		oc.Close()
+-		delete(s.clients, c.String())
+-	}
+-	s.clients[c.String()] = c
+-	s.cMu.Unlock()
+-
+-	err := c.Run(stream, s.config)
+-	s.cMu.Lock()
+-	delete(s.clients, c.String())
+-	s.cMu.Unlock()
+-
+-	log.Flush()
+-	return err
++	// Subscribe is outside the P0 authorization catalog. Reject it at the RPC
++	// boundary before peer inspection, client creation, or backend selection.
++	return status.Error(codes.Unimplemented, "gNMI Subscribe is not supported")
+ }
+ 
+ // checkEncodingAndModel checks whether encoding and models are supported by the server. Return error if anything is unsupported.
+-- 
+2.47.3
+

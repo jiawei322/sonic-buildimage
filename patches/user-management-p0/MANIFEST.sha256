@@ -1,0 +1,19 @@
+# Format: SHA256  relative patch path
+#
+# sonic-mgmt-common
+# upstream base: bb0e47d3e6eb98a27b386636da91a7bfb4ecefbc (origin/202505)
+# exported head: 7b2de0a091a2fe57d68860a15380436ff3234675
+b387faf110577abcea8b81e7fcbe9788e6f58f3b9e938d3db82fd124a146fccb  sonic-mgmt-common/0001-Add-P0-unified-authorization-core.patch
+
+# sonic-gnmi
+# upstream base: 9e9223d80b85134186fd256827d16c6e46485b23 (origin/202505)
+# exported head: 8314f7ca390b8c5610a921977a6b51acbbd87761
+0184c0af913d1d6123a79600d8ede979f91f6048ce51fa2761eb6ff9e8e41d32  sonic-gnmi/0001-Reject-gNMI-Subscribe-for-user-management-P0.patch
+7c653f0582d6e0e2515b8084ebc9f3d5b9e89de64a01664e8fb5acf387260e52  sonic-gnmi/0002-Add-gNMI-P0-authorization-gate.patch
+
+# sonic-mgmt-framework
+# upstream base: d41046ff9374ee393cf0ea62c088421f4b2870c7 (origin/202505)
+# exported head: 0c23c439b23e2703346702c7e674a43974d6966c
+aa6dd7936526851d4c731d105fd95b14188b1fcb6e598a01aad8b1d074075c6f  sonic-mgmt-framework/0001-Remove-unrestricted-Klish-system-command.patch
+8e9967ed3eb44cffaf0d26b709ac6cb8fadb7b36cc02e233402921611f918e19  sonic-mgmt-framework/0002-Add-RESTCONF-P0-authorization-gate.patch
+7cbf8c354452f716a8033632d36ff9875d79b439521eda76385c1521d03a65c5  sonic-mgmt-framework/0003-Add-Klish-authorization-IPC-foundation.patch

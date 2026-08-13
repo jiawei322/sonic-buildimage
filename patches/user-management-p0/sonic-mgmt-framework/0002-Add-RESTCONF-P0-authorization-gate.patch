@@ -1,0 +1,1988 @@
+From 3eba2ec76ac30d93e8b46231e5229a5c4fbffdad Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 13 Aug 2026 14:10:42 +0800
+Subject: [PATCH 2/3] Add RESTCONF P0 authorization gate
+
+---
+ rest/main/main.go                   |  10 +-
+ rest/server/authz_gate.go           | 278 +++++++++++++++++
+ rest/server/authz_gate_test.go      | 322 +++++++++++++++++++
+ rest/server/authz_normalize.go      | 461 ++++++++++++++++++++++++++++
+ rest/server/authz_normalize_test.go | 335 ++++++++++++++++++++
+ rest/server/context.go              |   8 +
+ rest/server/handler.go              |   8 +
+ rest/server/handler_test.go         |  32 ++
+ rest/server/pamAuth.go              | 162 +++++++---
+ rest/server/pamAuth_test.go         |  13 +-
+ rest/server/router.go               |  16 +-
+ rest/server/subject_auth_test.go    | 119 +++++++
+ 12 files changed, 1720 insertions(+), 44 deletions(-)
+ create mode 100644 rest/server/authz_gate.go
+ create mode 100644 rest/server/authz_gate_test.go
+ create mode 100644 rest/server/authz_normalize.go
+ create mode 100644 rest/server/authz_normalize_test.go
+ create mode 100644 rest/server/subject_auth_test.go
+
+diff --git a/rest/main/main.go b/rest/main/main.go
+index b07ce74..6790ca5 100644
+--- a/rest/main/main.go
++++ b/rest/main/main.go
+@@ -87,7 +87,15 @@ func main() {
+ 
+ 	openapi.Load()
+ 
+-	rtrConfig := server.RouterConfig{}
++	rtrConfig := server.RouterConfig{
++		// Production Provider wiring (catalog, policy snapshot, bootstrap
++		// binding, audit sink, evidence key) is not available yet. Inject a
++		// fail-close gate so RESTCONF never reaches translib without a real
++		// authorization decision. Replace with
++		// server.NewProviderAuthorizationGate(provider) when those sources
++		// are deployed and constructed at process start.
++		AuthzGate: server.NewDenyAllAuthorizationGate(),
++	}
+ 	if clientAuth == "user" {
+ 		rtrConfig.AuthEnable = true
+ 	}
+diff --git a/rest/server/authz_gate.go b/rest/server/authz_gate.go
+new file mode 100644
+index 0000000..4dab7ae
+--- /dev/null
++++ b/rest/server/authz_gate.go
+@@ -0,0 +1,278 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package server
++
++import (
++	"crypto/sha256"
++	"fmt"
++	"net/http"
++	"sort"
++
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
++	"github.com/golang/glog"
++)
++
++// restconfCallerID is the fixed caller identity for in-process RESTCONF
++// authorization requests. Executors must verify Evidence against this value.
++const restconfCallerID = "restconf-server"
++
++// AuthorizationGate is the RESTCONF-facing pre-translib authorization contract.
++//
++// Production wiring injects an adapter over authorization.Provider once
++// catalog, policy snapshot, bootstrap binding, evidence key, and audit sink
++// are available. Until then, NewDenyAllAuthorizationGate provides fail-close
++// behavior without inventing CONFIG_DB or bootstrap data sources.
++//
++// Implementations must not consult Linux groups, request headers, or client
++// self-reported roles as product role authority.
++type AuthorizationGate interface {
++	// Authorize evaluates a fully normalized authorization request.
++	// A deny decision must not return usable Evidence.
++	Authorize(req *authorization.AuthorizationRequest) (*authorization.Decision, error)
++
++	// VerifyEvidence validates Evidence before any business side effect.
++	VerifyEvidence(
++		e *authorization.Evidence,
++		subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion string,
++	) error
++}
++
++// DenyAllAuthorizationGate is the default gate when production Provider
++// dependencies are not wired. Every call fails closed.
++type DenyAllAuthorizationGate struct{}
++
++// NewDenyAllAuthorizationGate returns a fail-close gate for unconfigured
++// RESTCONF processes.
++func NewDenyAllAuthorizationGate() AuthorizationGate {
++	return DenyAllAuthorizationGate{}
++}
++
++// Authorize always denies with PROVIDER_UNAVAILABLE.
++func (DenyAllAuthorizationGate) Authorize(req *authorization.AuthorizationRequest) (*authorization.Decision, error) {
++	corr := ""
++	if req != nil {
++		corr = req.CorrelationID
++	}
++	return &authorization.Decision{
++		Allowed:       false,
++		ReasonCode:    authorization.ReasonProviderUnavailable,
++		CorrelationID: corr,
++	}, nil
++}
++
++// VerifyEvidence always rejects; deny-all never issues usable evidence.
++func (DenyAllAuthorizationGate) VerifyEvidence(
++	e *authorization.Evidence,
++	subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion string,
++) error {
++	return fmt.Errorf("authorization provider unavailable")
++}
++
++// ProviderAuthorizationGate adapts a fully constructed authorization.Provider
++// for in-process RESTCONF use. Construction of Provider (catalogs, snapshot,
++// bootstrap, audit, signer key) remains the responsibility of production
++// wiring and is intentionally out of scope for this package.
++type ProviderAuthorizationGate struct {
++	Provider *authorization.Provider
++}
++
++// NewProviderAuthorizationGate wraps p. A nil provider yields DenyAll.
++func NewProviderAuthorizationGate(p *authorization.Provider) AuthorizationGate {
++	if p == nil {
++		return NewDenyAllAuthorizationGate()
++	}
++	return &ProviderAuthorizationGate{Provider: p}
++}
++
++// Authorize delegates to the unified Provider.
++func (g *ProviderAuthorizationGate) Authorize(req *authorization.AuthorizationRequest) (*authorization.Decision, error) {
++	if g == nil || g.Provider == nil {
++		return DenyAllAuthorizationGate{}.Authorize(req)
++	}
++	return g.Provider.Authorize(req)
++}
++
++// VerifyEvidence delegates to the unified Provider.
++func (g *ProviderAuthorizationGate) VerifyEvidence(
++	e *authorization.Evidence,
++	subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion string,
++) error {
++	if g == nil || g.Provider == nil {
++		return DenyAllAuthorizationGate{}.VerifyEvidence(e, subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion)
++	}
++	return g.Provider.VerifyEvidence(e, subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion)
++}
++
++// authorizeBeforeTranslib is the RESTCONF Provider front-gate.
++// It must run after request parsing and before any translib call.
++// Fail-close cases: missing subject, normalization failure, gate deny,
++// missing/invalid evidence.
++func authorizeBeforeTranslib(r *http.Request, rc *RequestContext, args *translibArgs) error {
++	if rc == nil || rc.Subject == nil {
++		glog.Warningf("[%s] Authorization fail-close: no trusted subject", getRequestID(r))
++		return authzHTTPError(authorization.ReasonSubjectInvalid)
++	}
++	if err := rc.Subject.Validate(); err != nil {
++		glog.Warningf("[%s] Authorization fail-close: invalid subject: %v", rc.ID, err)
++		return authzHTTPError(authorization.ReasonSubjectInvalid)
++	}
++
++	gate := resolveAuthorizationGate(r)
++	if gate == nil {
++		glog.Warningf("[%s] Authorization fail-close: no authorization gate", rc.ID)
++		return authzHTTPError(authorization.ReasonProviderUnavailable)
++	}
++
++	norm, err := normalizeRESTCONFRequest(r, rc, args)
++	if err != nil {
++		// Normalization errors are already httpErrorType with stable external text.
++		glog.Warningf("[%s] Authorization normalization denied: %v", rc.ID, err)
++		return err
++	}
++
++	req := &authorization.AuthorizationRequest{
++		Subject:         rc.Subject,
++		CallerID:        restconfCallerID,
++		EntryType:       authorization.EntryTypeRESTCONF,
++		EntryID:         norm.EntryID,
++		ProtocolOp:      norm.ProtocolOp,
++		NormalizedPath:  norm.NormalizedPath,
++		RequestedFields: norm.RequestedFields,
++		Scope:           norm.Scope,
++		RequestDigest:   norm.RequestDigest,
++		CorrelationID:   rc.ID,
++	}
++
++	decision, err := gate.Authorize(req)
++	if err != nil {
++		glog.Warningf("[%s] Authorization gate error: %v", rc.ID, err)
++		return authzHTTPError(authorization.ReasonProviderUnavailable)
++	}
++	if decision == nil {
++		glog.Warningf("[%s] Authorization gate returned nil decision", rc.ID)
++		return authzHTTPError(authorization.ReasonProviderUnavailable)
++	}
++	if !decision.Allowed {
++		reason := decision.ReasonCode
++		if reason == "" {
++			reason = authorization.ReasonDefaultDeny
++		}
++		glog.Warningf("[%s] Authorization denied: reason=%s entry=%s subject=%s",
++			rc.ID, reason, norm.EntryID, rc.Subject.SubjectID)
++		return authzHTTPError(reason)
++	}
++	if decision.Evidence == nil {
++		glog.Warningf("[%s] Authorization allow without evidence (fail-close)", rc.ID)
++		return authzHTTPError(authorization.ReasonEvidenceInvalid)
++	}
++	if !evidenceMatchesDecision(decision, norm, rc.ID) {
++		glog.Warningf("[%s] Authorization evidence does not match allow decision", rc.ID)
++		return authzHTTPError(authorization.ReasonEvidenceInvalid)
++	}
++
++	scopeDig := restconfScopeDigest(norm.Scope)
++	if err := gate.VerifyEvidence(
++		decision.Evidence,
++		rc.Subject.SubjectID,
++		restconfCallerID,
++		norm.EntryID,
++		scopeDig,
++		norm.RequestDigest,
++		decision.PolicyVersion,
++	); err != nil {
++		glog.Warningf("[%s] Evidence verification failed: %v", rc.ID, err)
++		return authzHTTPError(authorization.ReasonEvidenceInvalid)
++	}
++
++	// Constrain a bare GET to the normalized catalog field set. Explicit
++	// RESTCONF field paths remain unchanged for translib after their normalized
++	// leaf set has been validated and bound into Evidence.
++	if len(args.fields) == 0 && norm.ProtocolOp == "GET" {
++		args.fields = append([]string(nil), norm.RequestedFields...)
++	}
++
++	glog.Infof("[%s] Authorization allowed: entry=%s caps=%v policy=%s",
++		rc.ID, norm.EntryID, decision.CapabilityIDs, decision.PolicyVersion)
++	return nil
++}
++
++func evidenceMatchesDecision(decision *authorization.Decision, norm *restconfNormalizedRequest, correlationID string) bool {
++	if decision == nil || decision.Evidence == nil || norm == nil {
++		return false
++	}
++	e := decision.Evidence
++	if e.CorrelationID != correlationID || decision.CorrelationID != correlationID {
++		return false
++	}
++	if decision.Scope != norm.Scope || e.ScopeDigest != restconfScopeDigest(decision.Scope) {
++		return false
++	}
++	want := append([]string(nil), decision.CapabilityIDs...)
++	got := append([]string(nil), e.CapabilityIDs...)
++	sort.Strings(want)
++	sort.Strings(got)
++	if len(want) == 0 || len(want) != len(got) {
++		return false
++	}
++	for i := range want {
++		if want[i] != got[i] {
++			return false
++		}
++	}
++	return true
++}
++
++// resolveAuthorizationGate returns the gate from RouterConfig, or deny-all.
++func resolveAuthorizationGate(r *http.Request) AuthorizationGate {
++	if r == nil {
++		return NewDenyAllAuthorizationGate()
++	}
++	cv := getContextValue(r, routerObjContextKey)
++	if cv == nil {
++		return NewDenyAllAuthorizationGate()
++	}
++	rr, ok := cv.(*Router)
++	if !ok || rr == nil || rr.config.AuthzGate == nil {
++		return NewDenyAllAuthorizationGate()
++	}
++	return rr.config.AuthzGate
++}
++
++// authzHTTPError maps an internal reason code to an external HTTP error that
++// does not leak entry catalog, role expansion, or policy internals.
++func authzHTTPError(reason authorization.ReasonCode) error {
++	switch reason {
++	case authorization.ReasonSubjectInvalid:
++		// Treat as unauthenticated/untrusted principal.
++		return httpError(http.StatusUnauthorized, "authentication required")
++	case authorization.ReasonEntryNotFound:
++		// Unregistered path/method/field/scope: stable deny without catalog leak.
++		return httpError(http.StatusForbidden, "access denied")
++	default:
++		return httpError(http.StatusForbidden, "access denied")
++	}
++}
++
++// restconfScopeDigest mirrors authorization.digestString for Evidence checks
++// without depending on unexported core helpers.
++func restconfScopeDigest(scope string) string {
++	h := sha256.Sum256([]byte(scope))
++	return fmt.Sprintf("%x", h[:8])
++}
+diff --git a/rest/server/authz_gate_test.go b/rest/server/authz_gate_test.go
+new file mode 100644
+index 0000000..dc6d85f
+--- /dev/null
++++ b/rest/server/authz_gate_test.go
+@@ -0,0 +1,322 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package server
++
++import (
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os/user"
++	"strconv"
++	"testing"
++	"time"
++
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
++)
++
++func TestNewRESTCONFSubjectContext_ValidLocal(t *testing.T) {
++	current, err := user.Current()
++	if err != nil {
++		t.Fatalf("current user: %v", err)
++	}
++	sc, err := newRESTCONFSubjectContext(current.Username, "REST-1", "10.0.0.1")
++	if err != nil {
++		t.Fatalf("create subject: %v", err)
++	}
++	if sc.SubjectID != "local|default|"+current.Username {
++		t.Errorf("subject_id=%s", sc.SubjectID)
++	}
++	wantUID, err := strconv.Atoi(current.Uid)
++	if err != nil {
++		t.Fatalf("current uid: %v", err)
++	}
++	wantGID, err := strconv.Atoi(current.Gid)
++	if err != nil {
++		t.Fatalf("current gid: %v", err)
++	}
++	if sc.LocalUID != wantUID || sc.LocalGID != wantGID {
++		t.Errorf("uid/gid=%d/%d want %d/%d", sc.LocalUID, sc.LocalGID, wantUID, wantGID)
++	}
++	if sc.IdentitySource != authorization.IdentitySourceLocal {
++		t.Errorf("identity_source=%s", sc.IdentitySource)
++	}
++	if sc.EntryType != authorization.EntryTypeRESTCONF {
++		t.Errorf("entry_type=%s", sc.EntryType)
++	}
++	if sc.Issuer != restconfSubjectIssuer {
++		t.Errorf("issuer=%s", sc.Issuer)
++	}
++	if sc.ConsoleTrust != authorization.ConsoleTrustNotConsole {
++		t.Errorf("console_trust=%s", sc.ConsoleTrust)
++	}
++	if sc.SessionID == "" || sc.CorrelationID != "REST-1" {
++		t.Errorf("session/correlation not set: %s %s", sc.SessionID, sc.CorrelationID)
++	}
++	// Must not invent product roles on the subject.
++	if err := sc.Validate(); err != nil {
++		t.Errorf("Validate: %v", err)
++	}
++}
++
++func TestNewRESTCONFSubjectContext_RejectPipeUsername(t *testing.T) {
++	_, err := newRESTCONFSubjectContext("bad|user", "REST-1", "")
++	if err == nil {
++		t.Fatal("expected reject for username containing '|'")
++	}
++}
++
++func TestNewRESTCONFSubjectContext_RejectEmpty(t *testing.T) {
++	_, err := newRESTCONFSubjectContext("", "REST-1", "")
++	if err == nil {
++		t.Fatal("expected reject for empty username")
++	}
++}
++
++func TestNewRESTCONFSubjectContext_UnknownUserFailsClosed(t *testing.T) {
++	_, err := newRESTCONFSubjectContext("__sonic_missing_restconf_user__", "REST-1", "")
++	if err == nil {
++		t.Fatal("expected local identity lookup failure")
++	}
++}
++
++func TestDenyAllAuthorizationGate(t *testing.T) {
++	g := NewDenyAllAuthorizationGate()
++	d, err := g.Authorize(&authorization.AuthorizationRequest{CorrelationID: "c1"})
++	if err != nil {
++		t.Fatalf("Authorize error: %v", err)
++	}
++	if d.Allowed {
++		t.Fatal("deny-all must not allow")
++	}
++	if d.ReasonCode != authorization.ReasonProviderUnavailable {
++		t.Errorf("reason=%s", d.ReasonCode)
++	}
++	if err := g.VerifyEvidence(nil, "", "", "", "", "", ""); err == nil {
++		t.Fatal("deny-all VerifyEvidence must fail")
++	}
++}
++
++func TestNewProviderAuthorizationGate_NilFallsBackToDenyAll(t *testing.T) {
++	g := NewProviderAuthorizationGate(nil)
++	d, err := g.Authorize(&authorization.AuthorizationRequest{})
++	if err != nil {
++		t.Fatalf("Authorize error: %v", err)
++	}
++	if d.Allowed {
++		t.Fatal("nil provider adapter must deny")
++	}
++}
++
++func TestAuthorizeBeforeTranslib_NoSubjectFailClose(t *testing.T) {
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-system:system/state", nil)
++	rc := &RequestContext{ID: "REST-nosub"}
++	args := &translibArgs{method: "GET", path: "/openconfig-system:system/state"}
++
++	err := authorizeBeforeTranslib(r, rc, args)
++	if err == nil {
++		t.Fatal("expected fail-close without subject")
++	}
++	assertHTTPStatus(t, err, http.StatusUnauthorized)
++}
++
++func TestAuthorizeBeforeTranslib_DenyAllWithSubject(t *testing.T) {
++	sc := testRESTCONFSubject(t, "bob", "REST-deny")
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-system:system/state", nil)
++	router := &Router{config: RouterConfig{AuthzGate: NewDenyAllAuthorizationGate()}}
++	r = setContextValue(r, routerObjContextKey, router)
++
++	rc := &RequestContext{ID: "REST-deny", Subject: sc}
++	args := &translibArgs{method: "GET", path: "/openconfig-system:system/state"}
++
++	err := authorizeBeforeTranslib(r, rc, args)
++	if err == nil {
++		t.Fatal("expected deny when gate is deny-all")
++	}
++	assertHTTPStatus(t, err, http.StatusForbidden)
++}
++
++func TestAuthorizeBeforeTranslib_UnregisteredPathWithSubject(t *testing.T) {
++	sc := testRESTCONFSubject(t, "bob", "REST-path")
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-acl:acl", nil)
++	router := &Router{config: RouterConfig{AuthzGate: &allowGate{}}}
++	r = setContextValue(r, routerObjContextKey, router)
++
++	rc := &RequestContext{ID: "REST-path", Subject: sc}
++	args := &translibArgs{method: "GET", path: "/openconfig-acl:acl"}
++
++	err := authorizeBeforeTranslib(r, rc, args)
++	if err == nil {
++		t.Fatal("expected reject for unregistered path before gate allow")
++	}
++	assertHTTPStatus(t, err, http.StatusForbidden)
++}
++
++func TestAuthorizeBeforeTranslib_AllowGateAndEvidence(t *testing.T) {
++	sc := testRESTCONFSubject(t, "bob", "REST-allow")
++	gate := &allowGate{}
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-system:system/state", nil)
++	router := &Router{config: RouterConfig{AuthzGate: gate}}
++	r = setContextValue(r, routerObjContextKey, router)
++
++	rc := &RequestContext{ID: "REST-allow", Subject: sc}
++	args := &translibArgs{method: "GET", path: "/openconfig-system:system/state"}
++
++	if err := authorizeBeforeTranslib(r, rc, args); err != nil {
++		t.Fatalf("expected allow path to pass gate: %v", err)
++	}
++	if gate.authorizeCalls != 1 {
++		t.Errorf("Authorize calls=%d", gate.authorizeCalls)
++	}
++	if gate.verifyCalls != 1 {
++		t.Errorf("VerifyEvidence calls=%d", gate.verifyCalls)
++	}
++}
++
++func TestAuthorizeBeforeTranslib_EvidenceVerifyFailure(t *testing.T) {
++	sc := testRESTCONFSubject(t, "bob", "REST-ev")
++	gate := &allowGate{failVerify: true}
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-system:system/state", nil)
++	router := &Router{config: RouterConfig{AuthzGate: gate}}
++	r = setContextValue(r, routerObjContextKey, router)
++
++	rc := &RequestContext{ID: "REST-ev", Subject: sc}
++	args := &translibArgs{method: "GET", path: "/openconfig-system:system/state"}
++
++	err := authorizeBeforeTranslib(r, rc, args)
++	if err == nil {
++		t.Fatal("expected evidence verify failure to fail-close")
++	}
++	assertHTTPStatus(t, err, http.StatusForbidden)
++}
++
++func TestAuthorizeBeforeTranslib_EvidenceDecisionMismatch(t *testing.T) {
++	sc := testRESTCONFSubject(t, "bob", "REST-mismatch")
++	gate := &allowGate{tamperEvidence: true}
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-system:system/state", nil)
++	router := &Router{config: RouterConfig{AuthzGate: gate}}
++	r = setContextValue(r, routerObjContextKey, router)
++	rc := &RequestContext{ID: "REST-mismatch", Subject: sc}
++	args := &translibArgs{method: "GET", path: "/openconfig-system:system/state"}
++
++	err := authorizeBeforeTranslib(r, rc, args)
++	if err == nil {
++		t.Fatal("expected evidence capability mismatch to fail-close")
++	}
++	assertHTTPStatus(t, err, http.StatusForbidden)
++	if gate.verifyCalls != 0 {
++		t.Fatal("mismatched evidence must be rejected before Provider verification")
++	}
++}
++
++func testRESTCONFSubject(t *testing.T, username, correlationID string) *authorization.SubjectContext {
++	t.Helper()
++	sc := &authorization.SubjectContext{
++		SubjectID:            "local|default|" + username,
++		IdentitySource:       authorization.IdentitySourceLocal,
++		Realm:                "default",
++		Username:             username,
++		LocalUID:             1000,
++		LocalGID:             1000,
++		AuthenticationMethod: "test",
++		SessionID:            "test-session",
++		CorrelationID:        correlationID,
++		EntryType:            authorization.EntryTypeRESTCONF,
++		SourceAddress:        "127.0.0.1",
++		ConsoleTrust:         authorization.ConsoleTrustNotConsole,
++		AuthenticatedAt:      time.Now().UTC(),
++		Issuer:               restconfSubjectIssuer,
++	}
++	if err := sc.Validate(); err != nil {
++		t.Fatalf("test subject: %v", err)
++	}
++	return sc
++}
++
++func TestAuthzHTTPError_NoCatalogLeak(t *testing.T) {
++	err := authzHTTPError(authorization.ReasonEntryNotFound)
++	he := err.(httpErrorType)
++	if he.status != http.StatusForbidden {
++		t.Errorf("status=%d", he.status)
++	}
++	if he.message != "access denied" {
++		t.Errorf("message=%q must be stable and non-leaking", he.message)
++	}
++}
++
++// allowGate is a test double that allows and issues a minimal evidence object.
++// It is not a production Provider and does not invent policy data sources.
++type allowGate struct {
++	authorizeCalls int
++	verifyCalls    int
++	failVerify     bool
++	tamperEvidence bool
++	lastReq        *authorization.AuthorizationRequest
++}
++
++func (g *allowGate) Authorize(req *authorization.AuthorizationRequest) (*authorization.Decision, error) {
++	g.authorizeCalls++
++	g.lastReq = req
++	now := time.Now()
++	decision := &authorization.Decision{
++		Allowed:       true,
++		CapabilityIDs: []string{"system.status.read"},
++		Scope:         req.Scope,
++		PolicyVersion: "test-policy",
++		CorrelationID: req.CorrelationID,
++		Evidence: &authorization.Evidence{
++			EvidenceID:    "ev-test",
++			SubjectID:     req.Subject.SubjectID,
++			CallerID:      req.CallerID,
++			EntryID:       req.EntryID,
++			CapabilityIDs: []string{"system.status.read"},
++			ScopeDigest:   restconfScopeDigest(req.Scope),
++			RequestDigest: req.RequestDigest,
++			PolicyVersion: "test-policy",
++			IssuedAt:      now,
++			ExpiresAt:     now.Add(30 * time.Second),
++			CorrelationID: req.CorrelationID,
++			IntegrityTag:  "test",
++		},
++	}
++	if g.tamperEvidence {
++		decision.Evidence.CapabilityIDs = []string{"diagnostics.ping.execute"}
++	}
++	return decision, nil
++}
++
++func (g *allowGate) VerifyEvidence(
++	e *authorization.Evidence,
++	subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion string,
++) error {
++	g.verifyCalls++
++	if g.failVerify {
++		return fmt.Errorf("forced evidence failure")
++	}
++	if e == nil {
++		return fmt.Errorf("nil evidence")
++	}
++	if e.SubjectID != subjectID || e.CallerID != callerID || e.EntryID != entryID {
++		return fmt.Errorf("context mismatch")
++	}
++	if e.ScopeDigest != scopeDigest || e.RequestDigest != requestDigest || e.PolicyVersion != policyVersion {
++		return fmt.Errorf("digest/version mismatch")
++	}
++	return nil
++}
+diff --git a/rest/server/authz_normalize.go b/rest/server/authz_normalize.go
+new file mode 100644
+index 0000000..9e14ac8
+--- /dev/null
++++ b/rest/server/authz_normalize.go
+@@ -0,0 +1,461 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package server
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/url"
++	"regexp"
++	"sort"
++	"strings"
++
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
++)
++
++// restconfNormalizedRequest is the adapter-local view of a RESTCONF request
++// after path/field/scope normalization against the P0 EntryMapping catalog.
++type restconfNormalizedRequest struct {
++	EntryID         string
++	ProtocolOp      string
++	NormalizedPath  string
++	RequestedFields []string
++	Scope           string
++	RequestDigest   string
++}
++
++// restconfEntrySpec is the subset of EntryMapping needed for RESTCONF
++// normalization. Values match the P0 catalog selectors in
++// authorization.NewEntryMappingCatalog; they are not invented here.
++type restconfEntrySpec struct {
++	EntryID          string
++	Selector         string
++	ProtocolOp       string
++	AllowedFields    []string
++	ScopeParserID    string
++	ConstrainBareGet bool
++}
++
++// p0RESTCONFEntries is the static P0 RESTCONF registration used for
++// fail-close matching before Provider evaluation. Keep in lock-step with
++// authorization/entry_mapping.go RESTCONF rows.
++var p0RESTCONFEntries = []restconfEntrySpec{
++	{
++		EntryID:          "restconf.system.status",
++		Selector:         "/openconfig-system:system/state",
++		ProtocolOp:       "GET",
++		AllowedFields:    []string{"hostname", "current-time", "boot-time", "cpus", "memory"},
++		ScopeParserID:    "system-global",
++		ConstrainBareGet: true,
++	},
++	{
++		EntryID:          "restconf.interface.status",
++		Selector:         "/openconfig-interfaces:interfaces/interface/state",
++		ProtocolOp:       "GET",
++		AllowedFields:    []string{"name", "description", "admin-status", "oper-status", "speed", "mtu"},
++		ScopeParserID:    "interface-name",
++		ConstrainBareGet: true,
++	},
++	{
++		EntryID:       "restconf.interface.admin-state",
++		Selector:      "/openconfig-interfaces:interfaces/interface/config/enabled",
++		ProtocolOp:    "PATCH",
++		AllowedFields: []string{"enabled"},
++		ScopeParserID: "interface-name",
++	},
++	{
++		EntryID:          "restconf.authorization.self-effective",
++		Selector:         "/sonic-authorization:authorization/state/self-effective-permissions",
++		ProtocolOp:       "GET",
++		AllowedFields:    []string{"capability", "effect", "source-type"},
++		ScopeParserID:    "self-only",
++		ConstrainBareGet: true,
++	},
++}
++
++// gnmiStyleKeyExpr matches gNMI-style list keys: [name=Ethernet0]
++var gnmiStyleKeyExpr = regexp.MustCompile(`\[[^]=]+=([^\]]+)\]`)
++
++// restStyleKeyExpr matches RESTCONF-style list keys: =Ethernet0 or =Ethernet0,TYPE
++var restStyleSegmentExpr = regexp.MustCompile(`^([^=]+)=(.+)$`)
++
++// ethernetNameExpr accepts only canonical front-panel Ethernet interface
++// names, optionally including a breakout lane suffix.
++var ethernetNameExpr = regexp.MustCompile(`^Ethernet[0-9]+(?:/[0-9]+)?$`)
++
++// normalizeRESTCONFRequest converts the HTTP request into a catalog-aligned
++// authorization input. Unregistered path/method, mixed or out-of-bound fields,
++// missing/ambiguous/out-of-range scope, and self-query username parameters are
++// rejected as a whole (no silent clipping).
++func normalizeRESTCONFRequest(r *http.Request, rc *RequestContext, args *translibArgs) (*restconfNormalizedRequest, error) {
++	if r == nil || args == nil {
++		return nil, authzHTTPError(authorization.ReasonEntryNotFound)
++	}
++
++	protocolOp := restconfProtocolOp(args.method)
++	if protocolOp == "" {
++		return nil, authzHTTPError(authorization.ReasonEntryNotFound)
++	}
++
++	// Prefer the already-translated translib path; fall back to URL path.
++	rawPath := args.path
++	if rawPath == "" {
++		rawPath = trimRestconfPrefix(r.URL.Path)
++	}
++	selector, keys := stripPathKeys(rawPath)
++	if selector == "" {
++		return nil, authzHTTPError(authorization.ReasonEntryNotFound)
++	}
++
++	spec := matchRESTCONFEntry(selector, protocolOp)
++	if spec == nil {
++		return nil, authzHTTPError(authorization.ReasonEntryNotFound)
++	}
++
++	// Self-effective query must not accept a target username parameter.
++	if spec.ScopeParserID == "self-only" {
++		if err := rejectSelfQueryUsername(r); err != nil {
++			return nil, err
++		}
++	}
++
++	fields, err := collectRequestedFields(args, spec)
++	if err != nil {
++		return nil, err
++	}
++	if err := validateFieldsExact(fields, spec.AllowedFields); err != nil {
++		return nil, err
++	}
++	if protocolOp == "GET" && len(fields) == 0 && spec.ConstrainBareGet {
++		// A bare container GET would otherwise return every descendant exposed
++		// by translib, including fields outside the P0 EntryMapping contract.
++		fields = uniqueSorted(spec.AllowedFields)
++	}
++	if protocolOp == "PATCH" && len(spec.AllowedFields) > 0 && len(fields) == 0 {
++		return nil, authzHTTPError(authorization.ReasonEntryNotFound)
++	}
++	if err := validateRESTCONFWritePayload(spec, args.data); err != nil {
++		return nil, err
++	}
++
++	scope, err := parseRESTCONFScope(spec.ScopeParserID, keys)
++	if err != nil {
++		return nil, err
++	}
++
++	digest := computeRESTCONFRequestDigest(protocolOp, selector, fields, args.data, scope)
++
++	return &restconfNormalizedRequest{
++		EntryID:         spec.EntryID,
++		ProtocolOp:      protocolOp,
++		NormalizedPath:  selector,
++		RequestedFields: fields,
++		Scope:           scope,
++		RequestDigest:   digest,
++	}, nil
++}
++
++func validateRESTCONFWritePayload(spec *restconfEntrySpec, data []byte) error {
++	if spec.EntryID != "restconf.interface.admin-state" {
++		return nil
++	}
++	var raw interface{}
++	if len(data) == 0 || json.Unmarshal(data, &raw) != nil {
++		return authzHTTPError(authorization.ReasonEntryNotFound)
++	}
++	if _, ok := raw.(bool); ok {
++		return nil
++	}
++	obj, ok := raw.(map[string]interface{})
++	if !ok || len(obj) != 1 {
++		return authzHTTPError(authorization.ReasonEntryNotFound)
++	}
++	for key, value := range obj {
++		if stripModulePrefix(key) != "enabled" {
++			return authzHTTPError(authorization.ReasonEntryNotFound)
++		}
++		if _, ok := value.(bool); !ok {
++			return authzHTTPError(authorization.ReasonEntryNotFound)
++		}
++	}
++	return nil
++}
++
++func restconfProtocolOp(method string) string {
++	switch strings.ToUpper(method) {
++	case "GET", "HEAD":
++		return "GET"
++	case "PATCH":
++		return "PATCH"
++	case "PUT", "POST", "DELETE", "ACTION":
++		// Not registered for P0 RESTCONF business entries.
++		return strings.ToUpper(method)
++	default:
++		return ""
++	}
++}
++
++// matchRESTCONFEntry requires both selector and protocol operation to match.
++func matchRESTCONFEntry(selector, protocolOp string) *restconfEntrySpec {
++	for i := range p0RESTCONFEntries {
++		e := &p0RESTCONFEntries[i]
++		if e.Selector == selector && e.ProtocolOp == protocolOp {
++			return e
++		}
++	}
++	return nil
++}
++
++// stripPathKeys removes RESTCONF and gNMI list-key material and returns the
++// catalog selector path plus ordered key values for scope parsing.
++func stripPathKeys(path string) (selector string, keys []string) {
++	if path == "" {
++		return "", nil
++	}
++	if !strings.HasPrefix(path, "/") {
++		path = "/" + path
++	}
++
++	// First peel gNMI-style keys: interface[name=Ethernet0] → interface
++	var keyAcc []string
++	path = gnmiStyleKeyExpr.ReplaceAllStringFunc(path, func(m string) string {
++		sub := gnmiStyleKeyExpr.FindStringSubmatch(m)
++		if len(sub) == 2 {
++			if v, err := url.PathUnescape(sub[1]); err == nil {
++				keyAcc = append(keyAcc, v)
++			} else {
++				keyAcc = append(keyAcc, sub[1])
++			}
++		}
++		return ""
++	})
++
++	// Then peel REST-style segment keys: interface=Ethernet0 → interface
++	parts := strings.Split(path, "/")
++	out := make([]string, 0, len(parts))
++	for _, p := range parts {
++		if p == "" {
++			continue
++		}
++		if m := restStyleSegmentExpr.FindStringSubmatch(p); m != nil {
++			out = append(out, m[1])
++			// REST style may encode multiple keys as comma-separated values.
++			for _, kv := range strings.Split(m[2], ",") {
++				if v, err := url.PathUnescape(kv); err == nil {
++					keyAcc = append(keyAcc, v)
++				} else {
++					keyAcc = append(keyAcc, kv)
++				}
++			}
++			continue
++		}
++		out = append(out, p)
++	}
++
++	if len(out) == 0 {
++		return "", keyAcc
++	}
++	return "/" + strings.Join(out, "/"), keyAcc
++}
++
++func rejectSelfQueryUsername(r *http.Request) error {
++	q := extractQuery(r.URL.RawQuery)
++	for name := range q {
++		if strings.EqualFold(name, "username") || strings.EqualFold(name, "user") {
++			return authzHTTPError(authorization.ReasonEntryNotFound)
++		}
++	}
++	return nil
++}
++
++func collectRequestedFields(args *translibArgs, spec *restconfEntrySpec) ([]string, error) {
++	var fields []string
++
++	// RESTCONF fields query parameter (already parsed into args.fields).
++	for _, f := range args.fields {
++		fields = append(fields, splitFieldPath(f)...)
++	}
++
++	// Write body field names for PATCH/PUT/POST.
++	if len(args.data) > 0 && (args.method == "PATCH" || args.method == "PUT" || args.method == "POST") {
++		bodyFields, err := extractJSONBodyFields(args.data)
++		if err != nil {
++			return nil, authzHTTPError(authorization.ReasonEntryNotFound)
++		}
++		fields = append(fields, bodyFields...)
++	}
++
++	// Bare JSON leaf values (e.g. `true` for config/enabled) imply the single
++	// registered leaf when the entry allows exactly one field.
++	if len(args.data) > 0 && len(fields) == 0 &&
++		(args.method == "PATCH" || args.method == "PUT") &&
++		len(spec.AllowedFields) == 1 {
++		fields = append(fields, spec.AllowedFields[0])
++	}
++
++	return uniqueSorted(fields), nil
++}
++
++// splitFieldPath splits a RESTCONF fields expression into leaf names.
++// Example: "state/hostname" → ["hostname"]; "hostname" → ["hostname"].
++func splitFieldPath(f string) []string {
++	f = strings.TrimSpace(f)
++	if f == "" {
++		return nil
++	}
++	// fields param may use semicolon-separated paths (already split by query parser
++	// into args.fields entries). Each entry may still contain '/'.
++	parts := strings.Split(f, "/")
++	leaf := parts[len(parts)-1]
++	leaf = stripModulePrefix(leaf)
++	if leaf == "" {
++		return nil
++	}
++	return []string{leaf}
++}
++
++func extractJSONBodyFields(data []byte) ([]string, error) {
++	var raw interface{}
++	if err := json.Unmarshal(data, &raw); err != nil {
++		return nil, err
++	}
++	obj, ok := raw.(map[string]interface{})
++	if !ok {
++		// Non-object body (e.g. bare boolean for a leaf resource) maps to the
++		// leaf name implied by the entry; callers validate against AllowedFields.
++		// Represent as empty here only when the path itself is the leaf; the
++		// admin-state entry requires field "enabled" — bare true/false is treated
++		// as requesting that single registered field via path leaf name.
++		switch raw.(type) {
++		case bool, float64, string, nil:
++			return nil, nil
++		default:
++			return nil, fmt.Errorf("unsupported body type")
++		}
++	}
++
++	var fields []string
++	var walk func(map[string]interface{})
++	walk = func(m map[string]interface{}) {
++		for k, v := range m {
++			name := stripModulePrefix(k)
++			// Descend into nested objects; collect leaf keys.
++			if child, ok := v.(map[string]interface{}); ok {
++				// Container key itself is not a leaf field for P0 checks.
++				_ = name
++				walk(child)
++				continue
++			}
++			fields = append(fields, name)
++		}
++	}
++	walk(obj)
++	return fields, nil
++}
++
++func stripModulePrefix(name string) string {
++	if i := strings.Index(name, ":"); i >= 0 {
++		return name[i+1:]
++	}
++	return name
++}
++
++// validateFieldsExact rejects any field not in the allowed set. Empty fields
++// means "no explicit field list" and is accepted; Provider/entry mapping then
++// governs full-object reads for registered entries.
++func validateFieldsExact(fields, allowed []string) error {
++	if len(fields) == 0 {
++		return nil
++	}
++	allow := make(map[string]struct{}, len(allowed))
++	for _, a := range allowed {
++		allow[a] = struct{}{}
++	}
++	for _, f := range fields {
++		if _, ok := allow[f]; !ok {
++			return authzHTTPError(authorization.ReasonEntryNotFound)
++		}
++	}
++	return nil
++}
++
++func parseRESTCONFScope(parserID string, keys []string) (string, error) {
++	switch parserID {
++	case "system-global":
++		return "global", nil
++	case "self-only":
++		return "self", nil
++	case "interface-name":
++		name := ""
++		if len(keys) > 0 {
++			name = keys[0]
++		}
++		if name == "" {
++			return "", authzHTTPError(authorization.ReasonEntryNotFound)
++		}
++		// P0 interface scope is Ethernet only; other interface types are out of scope.
++		if !ethernetNameExpr.MatchString(name) {
++			return "", authzHTTPError(authorization.ReasonEntryNotFound)
++		}
++		return name, nil
++	default:
++		return "", authzHTTPError(authorization.ReasonEntryNotFound)
++	}
++}
++
++func computeRESTCONFRequestDigest(op, selector string, fields []string, body []byte, scope string) string {
++	h := sha256.New()
++	h.Write([]byte(op))
++	h.Write([]byte{0})
++	h.Write([]byte(selector))
++	h.Write([]byte{0})
++	h.Write([]byte(scope))
++	h.Write([]byte{0})
++	for _, f := range fields {
++		h.Write([]byte(f))
++		h.Write([]byte{0})
++	}
++	if len(body) > 0 {
++		h.Write(body)
++	}
++	return hex.EncodeToString(h.Sum(nil))
++}
++
++func uniqueSorted(in []string) []string {
++	if len(in) == 0 {
++		return nil
++	}
++	set := make(map[string]struct{}, len(in))
++	for _, s := range in {
++		if s == "" {
++			continue
++		}
++		set[s] = struct{}{}
++	}
++	out := make([]string, 0, len(set))
++	for s := range set {
++		out = append(out, s)
++	}
++	sort.Strings(out)
++	return out
++}
+diff --git a/rest/server/authz_normalize_test.go b/rest/server/authz_normalize_test.go
+new file mode 100644
+index 0000000..d216b43
+--- /dev/null
++++ b/rest/server/authz_normalize_test.go
+@@ -0,0 +1,335 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package server
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"reflect"
++	"strings"
++	"testing"
++
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
++)
++
++func TestStripPathKeys_RESTAndGNMI(t *testing.T) {
++	cases := []struct {
++		in       string
++		selector string
++		key0     string
++	}{
++		{
++			in:       "/openconfig-interfaces:interfaces/interface=Ethernet0/state",
++			selector: "/openconfig-interfaces:interfaces/interface/state",
++			key0:     "Ethernet0",
++		},
++		{
++			in:       "/openconfig-interfaces:interfaces/interface[name=Ethernet12]/config/enabled",
++			selector: "/openconfig-interfaces:interfaces/interface/config/enabled",
++			key0:     "Ethernet12",
++		},
++		{
++			in:       "/openconfig-system:system/state",
++			selector: "/openconfig-system:system/state",
++			key0:     "",
++		},
++	}
++	for _, tc := range cases {
++		sel, keys := stripPathKeys(tc.in)
++		if sel != tc.selector {
++			t.Errorf("stripPathKeys(%q) selector=%q want %q", tc.in, sel, tc.selector)
++		}
++		if tc.key0 == "" {
++			if len(keys) != 0 {
++				t.Errorf("stripPathKeys(%q) unexpected keys %v", tc.in, keys)
++			}
++		} else if len(keys) == 0 || keys[0] != tc.key0 {
++			t.Errorf("stripPathKeys(%q) keys=%v want first %q", tc.in, keys, tc.key0)
++		}
++	}
++}
++
++func TestNormalizeRESTCONF_SystemStatus(t *testing.T) {
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-system:system/state", nil)
++	rc := &RequestContext{ID: "REST-test"}
++	args := &translibArgs{
++		method: "GET",
++		path:   "/openconfig-system:system/state",
++	}
++	norm, err := normalizeRESTCONFRequest(r, rc, args)
++	if err != nil {
++		t.Fatalf("normalize failed: %v", err)
++	}
++	if norm.EntryID != "restconf.system.status" {
++		t.Errorf("entry=%s", norm.EntryID)
++	}
++	if norm.Scope != "global" {
++		t.Errorf("scope=%s want global", norm.Scope)
++	}
++	if norm.ProtocolOp != "GET" || norm.NormalizedPath != "/openconfig-system:system/state" {
++		t.Errorf("op/path = %s %s", norm.ProtocolOp, norm.NormalizedPath)
++	}
++	if norm.RequestDigest == "" {
++		t.Error("expected request digest")
++	}
++	if !reflect.DeepEqual(norm.RequestedFields, []string{"boot-time", "cpus", "current-time", "hostname", "memory"}) {
++		t.Errorf("default fields=%v", norm.RequestedFields)
++	}
++}
++
++func TestNormalizeRESTCONF_InterfaceStatusEthernet(t *testing.T) {
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-interfaces:interfaces/interface=Ethernet0/state", nil)
++	rc := &RequestContext{ID: "REST-test"}
++	args := &translibArgs{
++		method: "GET",
++		path:   "/openconfig-interfaces:interfaces/interface[name=Ethernet0]/state",
++	}
++	norm, err := normalizeRESTCONFRequest(r, rc, args)
++	if err != nil {
++		t.Fatalf("normalize failed: %v", err)
++	}
++	if norm.EntryID != "restconf.interface.status" {
++		t.Errorf("entry=%s", norm.EntryID)
++	}
++	if norm.Scope != "Ethernet0" {
++		t.Errorf("scope=%s want Ethernet0", norm.Scope)
++	}
++}
++
++func TestNormalizeRESTCONF_RejectNonEthernet(t *testing.T) {
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-interfaces:interfaces/interface=PortChannel1/state", nil)
++	rc := &RequestContext{ID: "REST-test"}
++	args := &translibArgs{
++		method: "GET",
++		path:   "/openconfig-interfaces:interfaces/interface[name=PortChannel1]/state",
++	}
++	_, err := normalizeRESTCONFRequest(r, rc, args)
++	if err == nil {
++		t.Fatal("expected reject for non-Ethernet interface scope")
++	}
++	assertHTTPStatus(t, err, http.StatusForbidden)
++}
++
++func TestNormalizeRESTCONF_RejectMalformedEthernet(t *testing.T) {
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-interfaces:interfaces/interface=EthernetOops/state", nil)
++	rc := &RequestContext{ID: "REST-test"}
++	args := &translibArgs{
++		method: "GET",
++		path:   "/openconfig-interfaces:interfaces/interface[name=EthernetOops]/state",
++	}
++	_, err := normalizeRESTCONFRequest(r, rc, args)
++	if err == nil {
++		t.Fatal("expected reject for malformed Ethernet scope")
++	}
++	assertHTTPStatus(t, err, http.StatusForbidden)
++}
++
++func TestNormalizeRESTCONF_RejectUnregisteredPath(t *testing.T) {
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-system:system/processes", nil)
++	rc := &RequestContext{ID: "REST-test"}
++	args := &translibArgs{
++		method: "GET",
++		path:   "/openconfig-system:system/processes",
++	}
++	_, err := normalizeRESTCONFRequest(r, rc, args)
++	if err == nil {
++		t.Fatal("expected reject for unregistered path")
++	}
++	assertHTTPStatus(t, err, http.StatusForbidden)
++}
++
++func TestNormalizeRESTCONF_RejectUnregisteredMethod(t *testing.T) {
++	r := httptest.NewRequest("DELETE", "/restconf/data/openconfig-system:system/state", nil)
++	rc := &RequestContext{ID: "REST-test"}
++	args := &translibArgs{
++		method: "DELETE",
++		path:   "/openconfig-system:system/state",
++	}
++	_, err := normalizeRESTCONFRequest(r, rc, args)
++	if err == nil {
++		t.Fatal("expected reject for unregistered method on path")
++	}
++	assertHTTPStatus(t, err, http.StatusForbidden)
++}
++
++func TestNormalizeRESTCONF_RejectOutOfBoundFields(t *testing.T) {
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-system:system/state?fields=hostname;processes", nil)
++	rc := &RequestContext{ID: "REST-test"}
++	args := &translibArgs{
++		method: "GET",
++		path:   "/openconfig-system:system/state",
++		fields: []string{"hostname", "processes"},
++	}
++	_, err := normalizeRESTCONFRequest(r, rc, args)
++	if err == nil {
++		t.Fatal("expected reject for unregistered field processes")
++	}
++	assertHTTPStatus(t, err, http.StatusForbidden)
++}
++
++func TestNormalizeRESTCONF_RejectMixedBodyFields(t *testing.T) {
++	body := `{"enabled":true,"description":"nope"}`
++	r := httptest.NewRequest("PATCH", "/restconf/data/openconfig-interfaces:interfaces/interface=Ethernet0/config/enabled", strings.NewReader(body))
++	rc := &RequestContext{ID: "REST-test"}
++	args := &translibArgs{
++		method: "PATCH",
++		path:   "/openconfig-interfaces:interfaces/interface[name=Ethernet0]/config/enabled",
++		data:   []byte(body),
++	}
++	_, err := normalizeRESTCONFRequest(r, rc, args)
++	if err == nil {
++		t.Fatal("expected reject for mixed registered/unregistered body fields")
++	}
++	assertHTTPStatus(t, err, http.StatusForbidden)
++}
++
++func TestNormalizeRESTCONF_AdminStateEnabled(t *testing.T) {
++	body := `{"openconfig-interfaces:enabled":true}`
++	r := httptest.NewRequest("PATCH", "/restconf/data/openconfig-interfaces:interfaces/interface=Ethernet4/config/enabled", strings.NewReader(body))
++	rc := &RequestContext{ID: "REST-test"}
++	args := &translibArgs{
++		method: "PATCH",
++		path:   "/openconfig-interfaces:interfaces/interface[name=Ethernet4]/config/enabled",
++		data:   []byte(body),
++	}
++	norm, err := normalizeRESTCONFRequest(r, rc, args)
++	if err != nil {
++		t.Fatalf("normalize failed: %v", err)
++	}
++	if norm.EntryID != "restconf.interface.admin-state" {
++		t.Errorf("entry=%s", norm.EntryID)
++	}
++	if norm.Scope != "Ethernet4" {
++		t.Errorf("scope=%s", norm.Scope)
++	}
++	if len(norm.RequestedFields) != 1 || norm.RequestedFields[0] != "enabled" {
++		t.Errorf("fields=%v", norm.RequestedFields)
++	}
++}
++
++func TestNormalizeRESTCONF_RejectEmptyAdminStatePatch(t *testing.T) {
++	body := `{}`
++	r := httptest.NewRequest("PATCH", "/restconf/data/openconfig-interfaces:interfaces/interface=Ethernet4/config/enabled", strings.NewReader(body))
++	rc := &RequestContext{ID: "REST-test"}
++	args := &translibArgs{
++		method: "PATCH",
++		path:   "/openconfig-interfaces:interfaces/interface[name=Ethernet4]/config/enabled",
++		data:   []byte(body),
++	}
++	_, err := normalizeRESTCONFRequest(r, rc, args)
++	if err == nil {
++		t.Fatal("expected reject for PATCH without enabled field")
++	}
++	assertHTTPStatus(t, err, http.StatusForbidden)
++}
++
++func TestNormalizeRESTCONF_RejectNonBooleanAdminState(t *testing.T) {
++	body := `{"enabled":"true"}`
++	r := httptest.NewRequest("PATCH", "/restconf/data/openconfig-interfaces:interfaces/interface=Ethernet4/config/enabled", strings.NewReader(body))
++	rc := &RequestContext{ID: "REST-test"}
++	args := &translibArgs{
++		method: "PATCH",
++		path:   "/openconfig-interfaces:interfaces/interface[name=Ethernet4]/config/enabled",
++		data:   []byte(body),
++	}
++	_, err := normalizeRESTCONFRequest(r, rc, args)
++	if err == nil {
++		t.Fatal("expected reject for non-boolean enabled value")
++	}
++	assertHTTPStatus(t, err, http.StatusForbidden)
++}
++
++func TestNormalizeRESTCONF_SelfEffectiveRejectsUsername(t *testing.T) {
++	r := httptest.NewRequest("GET", "/restconf/data/sonic-authorization:authorization/state/self-effective-permissions?username=other", nil)
++	rc := &RequestContext{ID: "REST-test"}
++	args := &translibArgs{
++		method: "GET",
++		path:   "/sonic-authorization:authorization/state/self-effective-permissions",
++	}
++	_, err := normalizeRESTCONFRequest(r, rc, args)
++	if err == nil {
++		t.Fatal("expected reject when username query is present on self-effective path")
++	}
++	assertHTTPStatus(t, err, http.StatusForbidden)
++}
++
++func TestNormalizeRESTCONF_SelfEffectiveOK(t *testing.T) {
++	r := httptest.NewRequest("GET", "/restconf/data/sonic-authorization:authorization/state/self-effective-permissions", nil)
++	rc := &RequestContext{ID: "REST-test"}
++	args := &translibArgs{
++		method: "GET",
++		path:   "/sonic-authorization:authorization/state/self-effective-permissions",
++	}
++	norm, err := normalizeRESTCONFRequest(r, rc, args)
++	if err != nil {
++		t.Fatalf("normalize failed: %v", err)
++	}
++	if norm.EntryID != "restconf.authorization.self-effective" {
++		t.Errorf("entry=%s", norm.EntryID)
++	}
++	if norm.Scope != "self" {
++		t.Errorf("scope=%s", norm.Scope)
++	}
++}
++
++func TestP0RESTCONFEntriesAlignWithCatalog(t *testing.T) {
++	// Guard against local selector drift from the authorization package catalog.
++	// Does not construct a Provider or invent policy/bootstrap data.
++	cat := authorization.NewEntryMappingCatalog()
++	for _, e := range p0RESTCONFEntries {
++		if strings.HasPrefix(e.EntryID, "test.") {
++			continue
++		}
++		if e.EntryID == "" || e.Selector == "" || e.ProtocolOp == "" {
++			t.Errorf("incomplete local entry: %+v", e)
++		}
++		if !strings.HasPrefix(e.Selector, "/") {
++			t.Errorf("selector must be absolute: %s", e.Selector)
++		}
++		em, ok := cat.GetByID(e.EntryID)
++		if !ok {
++			t.Errorf("entry %s missing from authorization catalog", e.EntryID)
++			continue
++		}
++		if em.Selector != e.Selector || em.ProtocolOp != e.ProtocolOp {
++			t.Errorf("entry %s selector/op mismatch local=%s/%s catalog=%s/%s",
++				e.EntryID, e.Selector, e.ProtocolOp, em.Selector, em.ProtocolOp)
++		}
++		if em.ScopeParserID != e.ScopeParserID {
++			t.Errorf("entry %s scope parser mismatch local=%s catalog=%s",
++				e.EntryID, e.ScopeParserID, em.ScopeParserID)
++		}
++		if !reflect.DeepEqual(uniqueSorted(em.AllowedFields), uniqueSorted(e.AllowedFields)) {
++			t.Errorf("entry %s allowed fields mismatch local=%v catalog=%v",
++				e.EntryID, e.AllowedFields, em.AllowedFields)
++		}
++	}
++}
++
++func assertHTTPStatus(t *testing.T, err error, want int) {
++	t.Helper()
++	he, ok := err.(httpErrorType)
++	if !ok {
++		t.Fatalf("error type %T, want httpErrorType: %v", err, err)
++	}
++	if he.status != want {
++		t.Fatalf("status=%d want %d msg=%q", he.status, want, he.message)
++	}
++}
+diff --git a/rest/server/context.go b/rest/server/context.go
+index f4191e5..322b53c 100644
+--- a/rest/server/context.go
++++ b/rest/server/context.go
+@@ -26,6 +26,8 @@ import (
+ 	"net/http"
+ 	"regexp"
+ 	"sync/atomic"
++
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
+ )
+ 
+ // RequestContext holds metadata about REST request.
+@@ -53,6 +55,12 @@ type RequestContext struct {
+ 	// swagger and map them back to yang names while converting
+ 	// REST paths to TransLib paths.
+ 	PMap NameMap
++
++	// Subject is the trusted local SubjectContext created only after
++	// successful RESTCONF authentication. It is never populated from
++	// client-supplied headers, request parameters, or Linux groups.
++	// Nil means no trusted subject (fail-close for authorized paths).
++	Subject *authorization.SubjectContext
+ }
+ 
+ type contextkey int
+diff --git a/rest/server/handler.go b/rest/server/handler.go
+index 584a09d..72acbf1 100644
+--- a/rest/server/handler.go
++++ b/rest/server/handler.go
+@@ -65,6 +65,14 @@ func Process(w http.ResponseWriter, r *http.Request) {
+ 	args.path = getPathForTranslib(r, rc)
+ 	glog.V(1).Infof("[%s] Translated path = %s", reqID, args.path)
+ 
++	// Provider front-gate: require trusted subject, normalize entry/fields/scope,
++	// authorize, and verify Evidence before any translib side effect.
++	if err = authorizeBeforeTranslib(r, rc, &args); err != nil {
++		glog.Warningf("[%s] Authorization gate blocked request: %v", reqID, err)
++		status, data, rtype = prepareErrorResponse(err, r)
++		goto write_resp
++	}
++
+ 	status, data, err = invokeTranslib(&args, rc)
+ 	if err != nil {
+ 		glog.Warningf("[%s] Translib error %T - %v", reqID, err, err)
+diff --git a/rest/server/handler_test.go b/rest/server/handler_test.go
+index c89f6db..a9ccaad 100644
+--- a/rest/server/handler_test.go
++++ b/rest/server/handler_test.go
+@@ -34,6 +34,34 @@ import (
+ 
+ var testRouter *Router
+ 
++func init() {
++	// The community handler tests use mock YANG paths that are intentionally
++	// absent from the production P0 catalog. Register them only in the test
++	// binary so existing Process-to-translib regression coverage remains valid.
++	testEntry := func(id, selector, op string, fields ...string) restconfEntrySpec {
++		return restconfEntrySpec{
++			EntryID:       "test." + id,
++			Selector:      selector,
++			ProtocolOp:    op,
++			AllowedFields: fields,
++			ScopeParserID: "system-global",
++		}
++	}
++	p0RESTCONFEntries = append(p0RESTCONFEntries,
++		testEntry("sample.get", "/api-tests:sample", "GET", "name"),
++		testEntry("sample.get.not-found", "/api-tests:sample/error/not-found", "GET", "name"),
++		testEntry("sample.put", "/api-tests:sample", "PUT"),
++		testEntry("sample.put.not-supported", "/api-tests:sample/error/not-supported", "PUT"),
++		testEntry("sample.post", "/api-tests:sample", "POST"),
++		testEntry("sample.post.invalid-args", "/api-tests:sample/error/invalid-args", "POST"),
++		testEntry("sample.rpc", "/api-tests:my-echo", "ACTION"),
++		testEntry("sample.patch", "/api-tests:sample", "PATCH"),
++		testEntry("sample.patch.unknown", "/api-tests:sample/error/unknown", "PATCH"),
++		testEntry("sample.delete", "/api-tests:sample", "DELETE"),
++		testEntry("sample.delete.not-found", "/api-tests:sample/error/not-found", "DELETE"),
++	)
++}
++
+ // Basic mux.Router tests
+ func TestRoutes(t *testing.T) {
+ 	// The code has to be valid, otherwise latest (1.19) version of go package
+@@ -754,6 +782,10 @@ func prepareRequest(t *testing.T, method, path, data string) *http.Request {
+ 	r := httptest.NewRequest(method, path, strings.NewReader(data))
+ 	rc, r := GetContext(r)
+ 	rc.ID = t.Name()
++	rc.Subject = testRESTCONFSubject(t, "handler-test", t.Name())
++	r = setContextValue(r, routerObjContextKey, &Router{
++		config: RouterConfig{AuthzGate: &allowGate{}},
++	})
+ 
+ 	if data != "" {
+ 		r.Header.Set("content-type", "application/json")
+diff --git a/rest/server/pamAuth.go b/rest/server/pamAuth.go
+index 0a35877..f765577 100644
+--- a/rest/server/pamAuth.go
++++ b/rest/server/pamAuth.go
+@@ -20,14 +20,27 @@
+ package server
+ 
+ import (
++	"crypto/rand"
++	"encoding/hex"
++	"fmt"
++	"net"
+ 	"net/http"
+ 	"os/user"
++	"strconv"
++	"strings"
++	"time"
+ 
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
+ 	"github.com/golang/glog"
+ 	//"github.com/msteinert/pam"
+ 	"golang.org/x/crypto/ssh"
+ )
+ 
++// restconfSubjectIssuer is the fixed issuer for SubjectContext created by
++// the RESTCONF authentication middleware. Product roles are never derived
++// here; they are resolved later by the authorization Provider.
++const restconfSubjectIssuer = "restconf-local-auth"
++
+ /*
+ type UserCredential struct {
+ 	Username string
+@@ -68,30 +81,16 @@ func PAMAuthUser(u string, p string) error {
+ }
+ */
+ 
+-func IsAdminGroup(username string) bool {
+-
+-	usr, err := user.Lookup(username)
+-	if err != nil {
+-		return false
+-	}
+-	gids, err := usr.GroupIds()
+-	if err != nil {
+-		return false
+-	}
+-	glog.V(2).Infof("User:%s, groups=%s", username, gids)
+-	admin, err := user.Lookup("admin")
+-	if err != nil {
+-		return false
+-	}
+-	for _, x := range gids {
+-		if x == admin.Gid {
+-			return true
+-		}
+-	}
+-	return false
+-}
+-
++// PAMAuthenAndAuthor authenticates the RESTCONF request and, on success only,
++// attaches a trusted local SubjectContext to the RequestContext.
++//
++// Authentication failure does not create a SubjectContext.
++// Linux groups and request headers are never treated as product roles;
++// product authorization is performed later by AuthorizationGate before
++// any translib call.
+ func PAMAuthenAndAuthor(r *http.Request, rc *RequestContext) error {
++	// Ensure no stale subject survives a failed or skipped auth path.
++	rc.Subject = nil
+ 
+ 	username, passwd, authOK := r.BasicAuth()
+ 	if authOK == false {
+@@ -99,6 +98,12 @@ func PAMAuthenAndAuthor(r *http.Request, rc *RequestContext) error {
+ 		return httpError(http.StatusUnauthorized, "")
+ 	}
+ 
++	username = strings.TrimSpace(username)
++	if username == "" || strings.Contains(username, "|") {
++		glog.Warningf("[%s] Rejecting invalid username for subject construction", rc.ID)
++		return httpError(http.StatusUnauthorized, "")
++	}
++
+ 	glog.Infof("[%s] Received user=%s", rc.ID, username)
+ 
+ 	/*
+@@ -121,38 +126,118 @@ func PAMAuthenAndAuthor(r *http.Request, rc *RequestContext) error {
+ 		},
+ 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+ 	}
+-	_, err := ssh.Dial("tcp", "127.0.0.1:22", config)
++	client, err := ssh.Dial("tcp", "127.0.0.1:22", config)
+ 	if err != nil {
+ 		glog.Infof("[%s] Failed to authenticate; %v", rc.ID, err)
+ 		return httpError(http.StatusUnauthorized, "")
+ 	}
++	defer client.Close()
+ 
+ 	glog.Infof("[%s] Authentication passed. user=%s ", rc.ID, username)
+ 
+-	//Allow SET request only if user belong to admin group
+-	if isWriteOperation(r) && IsAdminGroup(username) == false {
+-		glog.Warningf("[%s] Not an admin; cannot allow %s", rc.ID, r.Method)
+-		return httpError(http.StatusForbidden, "Not an admin user")
++	subject, err := newRESTCONFSubjectContext(username, rc.ID, clientAddress(r))
++	if err != nil {
++		// Auth succeeded but trusted subject could not be formed: fail-close.
++		glog.Warningf("[%s] Failed to create trusted subject: %v", rc.ID, err)
++		rc.Subject = nil
++		return httpError(http.StatusUnauthorized, "")
+ 	}
+-
+-	glog.Infof("[%s] Authorization passed", rc.ID)
++	rc.Subject = subject
++	glog.Infof("[%s] Trusted subject created: %s", rc.ID, subject.SubjectID)
+ 	return nil
+ }
+ 
+-// isWriteOperation checks if the HTTP request is a write operation
+-func isWriteOperation(r *http.Request) bool {
+-	m := r.Method
+-	return m == "POST" || m == "PUT" || m == "PATCH" || m == "DELETE"
++// newRESTCONFSubjectContext builds a P0 local SubjectContext for a successfully
++// authenticated RESTCONF user. Roles are intentionally omitted.
++func newRESTCONFSubjectContext(username, correlationID, sourceAddr string) (*authorization.SubjectContext, error) {
++	if username == "" || strings.Contains(username, "|") {
++		return nil, httpError(http.StatusUnauthorized, "invalid username")
++	}
++	if correlationID == "" {
++		return nil, httpError(http.StatusUnauthorized, "missing correlation id")
++	}
++
++	sessionID, err := newRESTCONFSessionID()
++	if err != nil {
++		return nil, err
++	}
++
++	uid, gid, err := lookupLocalIDs(username)
++	if err != nil {
++		return nil, err
++	}
++
++	sc := &authorization.SubjectContext{
++		SubjectID:            "local|default|" + username,
++		IdentitySource:       authorization.IdentitySourceLocal,
++		Realm:                "default",
++		Username:             username,
++		LocalUID:             uid,
++		LocalGID:             gid,
++		AuthenticationMethod: "local-basic-ssh",
++		SessionID:            sessionID,
++		CorrelationID:        correlationID,
++		EntryType:            authorization.EntryTypeRESTCONF,
++		SourceAddress:        sourceAddr,
++		PAMService:           "",
++		TTY:                  "",
++		ConsoleTrust:         authorization.ConsoleTrustNotConsole,
++		AuthenticatedAt:      time.Now().UTC(),
++		Issuer:               restconfSubjectIssuer,
++	}
++	if err := sc.Validate(); err != nil {
++		return nil, err
++	}
++	return sc, nil
++}
++
++// lookupLocalIDs returns the platform UID/GID facts for username. Subject
++// construction fails closed when NSS cannot provide unambiguous local facts.
++func lookupLocalIDs(username string) (int, int, error) {
++	usr, err := user.Lookup(username)
++	if err != nil {
++		return 0, 0, fmt.Errorf("lookup local user %q: %w", username, err)
++	}
++	uid, err := strconv.Atoi(usr.Uid)
++	if err != nil {
++		return 0, 0, fmt.Errorf("parse uid for local user %q: %w", username, err)
++	}
++	gid, err := strconv.Atoi(usr.Gid)
++	if err != nil {
++		return 0, 0, fmt.Errorf("parse gid for local user %q: %w", username, err)
++	}
++	return uid, gid, nil
++}
++
++func newRESTCONFSessionID() (string, error) {
++	var b [16]byte
++	if _, err := rand.Read(b[:]); err != nil {
++		return "", err
++	}
++	return "restconf-" + hex.EncodeToString(b[:]), nil
++}
++
++func clientAddress(r *http.Request) string {
++	if r == nil || r.RemoteAddr == "" {
++		return ""
++	}
++	host, _, err := net.SplitHostPort(r.RemoteAddr)
++	if err != nil {
++		return r.RemoteAddr
++	}
++	return host
+ }
+ 
+-// authMiddleware function creates a middleware for request
+-// authentication and authorization. This middleware will return
+-// 401 response if authentication fails and 403 if authorization
+-// fails.
++// authMiddleware function creates a middleware for request authentication.
++// On authentication success it attaches a trusted SubjectContext.
++// Authentication failure returns 401 and never creates a SubjectContext.
++// Product authorization is not performed here.
+ func authMiddleware(inner http.Handler) http.Handler {
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		config := getRouterConfig(r)
+ 		if config == nil || !config.AuthEnable {
++			// No authentication ⇒ no trusted subject. Downstream
++			// AuthorizationGate fails closed without a subject.
+ 			inner.ServeHTTP(w, r)
+ 			return
+ 		}
+@@ -160,6 +245,7 @@ func authMiddleware(inner http.Handler) http.Handler {
+ 		rc, r := GetContext(r)
+ 		err := PAMAuthenAndAuthor(r, rc)
+ 		if err != nil {
++			rc.Subject = nil
+ 			writeErrorResponse(w, r, err)
+ 		} else {
+ 			inner.ServeHTTP(w, r)
+diff --git a/rest/server/pamAuth_test.go b/rest/server/pamAuth_test.go
+index 5dd8e37..e1d37e2 100644
+--- a/rest/server/pamAuth_test.go
++++ b/rest/server/pamAuth_test.go
+@@ -104,8 +104,11 @@ func TestMain(m *testing.M) {
+ 	os.Exit(m.Run())
+ }
+ 
+-// Dummy test handler which returns 200 on success; 401 on
+-// authentication failure and 403 on authorization failure
++// Dummy test handler which returns 200 when the auth middleware allows the
++// request through. Product authorization is no longer performed in the
++// authentication middleware (Linux groups are not product roles); write
++// operations that authenticate successfully therefore reach this handler.
++// Provider front-gate coverage lives in authz_*_test.go.
+ func authTestHandler(w http.ResponseWriter, r *http.Request) {
+ 	w.WriteHeader(200)
+ }
+@@ -113,7 +116,9 @@ func authTestHandler(w http.ResponseWriter, r *http.Request) {
+ func TestAuth_LocalUser(t *testing.T) {
+ 	ensureAuthTestEnabled(t, "local")
+ 	testAuthGet(t, *lusrName, *lusrPass, 200)
+-	testAuthSet(t, *lusrName, *lusrPass, 403)
++	// Middleware authenticates only; non-admin write is no longer rejected
++	// via Linux group membership.
++	testAuthSet(t, *lusrName, *lusrPass, 200)
+ }
+ 
+ func TestAuth_LocalAdmin(t *testing.T) {
+@@ -125,7 +130,7 @@ func TestAuth_LocalAdmin(t *testing.T) {
+ func TestAuth_TacacsUser(t *testing.T) {
+ 	ensureAuthTestEnabled(t, "tacacs")
+ 	testAuthGet(t, *tusrName, *tusrPass, 200)
+-	testAuthSet(t, *tusrName, *tusrPass, 403)
++	testAuthSet(t, *tusrName, *tusrPass, 200)
+ }
+ 
+ func TestAuth_TacacsAdmin(t *testing.T) {
+diff --git a/rest/server/router.go b/rest/server/router.go
+index b4c4436..d841420 100644
+--- a/rest/server/router.go
++++ b/rest/server/router.go
+@@ -57,6 +57,13 @@ type RouterConfig struct {
+ 	// ServerAddr is the address to contact main server. Will be used to
+ 	// advertise the server's address (like yang download path).. Optional
+ 	ServerAddr string
++
++	// AuthzGate is the pre-translib authorization gate. When nil, RESTCONF
++	// fails closed with DenyAllAuthorizationGate. Production wiring injects
++	// a ProviderAuthorizationGate once catalogs, snapshot, bootstrap, audit,
++	// and evidence signing are available; this package does not invent those
++	// data sources.
++	AuthzGate AuthorizationGate
+ }
+ 
+ // ServeHTTP resolves and invokes the handler for http request r.
+@@ -435,7 +442,14 @@ func getRouteMatchInfo(r *http.Request) *routeMatchInfo {
+ // getRouterConfig returns the RouterConfig from current HTTP
+ // requests's context. Returns nil if the RouterConfig was not set.
+ func getRouterConfig(r *http.Request) *RouterConfig {
+-	rr := getContextValue(r, routerObjContextKey).(*Router)
++	if r == nil {
++		return nil
++	}
++	v := getContextValue(r, routerObjContextKey)
++	rr, ok := v.(*Router)
++	if !ok || rr == nil {
++		return nil
++	}
+ 	return &rr.config
+ }
+ 
+diff --git a/rest/server/subject_auth_test.go b/rest/server/subject_auth_test.go
+new file mode 100644
+index 0000000..a992fce
+--- /dev/null
++++ b/rest/server/subject_auth_test.go
+@@ -0,0 +1,119 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package server
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++// TestAuthMiddleware_NoAuthLeavesNoSubject verifies that when AuthEnable is
++// false the middleware does not fabricate a SubjectContext. Downstream
++// authorizeBeforeTranslib must then fail closed.
++func TestAuthMiddleware_NoAuthLeavesNoSubject(t *testing.T) {
++	var sawSubject bool
++	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		rc, _ := GetContext(r)
++		sawSubject = rc.Subject != nil
++		w.WriteHeader(http.StatusOK)
++	})
++
++	router := &Router{config: RouterConfig{AuthEnable: false}}
++	h := authMiddleware(inner)
++
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-system:system/state", nil)
++	r = setContextValue(r, routerObjContextKey, router)
++	// Pre-create request context the way loggingMiddleware would.
++	_, r = GetContext(r)
++
++	w := httptest.NewRecorder()
++	h.ServeHTTP(w, r)
++
++	if sawSubject {
++		t.Fatal("AuthEnable=false must not create a SubjectContext")
++	}
++	if w.Code != http.StatusOK {
++		t.Fatalf("status=%d", w.Code)
++	}
++}
++
++// TestAuthMiddleware_MissingBasicAuthNoSubject ensures authentication failure
++// does not attach a subject and returns 401.
++func TestAuthMiddleware_MissingBasicAuthNoSubject(t *testing.T) {
++	innerCalled := false
++	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		innerCalled = true
++		w.WriteHeader(http.StatusOK)
++	})
++
++	router := &Router{config: RouterConfig{AuthEnable: true}}
++	h := authMiddleware(inner)
++
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-system:system/state", nil)
++	r = setContextValue(r, routerObjContextKey, router)
++	rc, r := GetContext(r)
++
++	w := httptest.NewRecorder()
++	h.ServeHTTP(w, r)
++
++	if innerCalled {
++		t.Fatal("inner handler must not run on auth failure")
++	}
++	if rc.Subject != nil {
++		t.Fatal("auth failure must not create SubjectContext")
++	}
++	if w.Code != http.StatusUnauthorized {
++		t.Fatalf("status=%d want 401", w.Code)
++	}
++}
++
++func TestGetRouterConfig_MissingContextReturnsNil(t *testing.T) {
++	r := httptest.NewRequest("GET", "/", nil)
++	if config := getRouterConfig(r); config != nil {
++		t.Fatalf("config=%+v, want nil", config)
++	}
++}
++
++func TestProcess_NoSubjectFailsBeforeTranslib(t *testing.T) {
++	r := httptest.NewRequest("GET", "/restconf/data/openconfig-system:system/state", nil)
++	rc, r := GetContext(r)
++	rc.ID = t.Name()
++	rc.Produces.Add("application/json")
++	r = setContextValue(r, routerObjContextKey, &Router{
++		config: RouterConfig{AuthzGate: &allowGate{}},
++	})
++
++	w := httptest.NewRecorder()
++	Process(w, r)
++	if w.Code != http.StatusUnauthorized {
++		t.Fatalf("status=%d want 401", w.Code)
++	}
++}
++
++// TestClientAddressParsing covers RemoteAddr host extraction used for subject
++// source address (informational only; not a role authority).
++func TestClientAddressParsing(t *testing.T) {
++	r := httptest.NewRequest("GET", "/", nil)
++	r.RemoteAddr = "192.0.2.10:12345"
++	if got := clientAddress(r); got != "192.0.2.10" {
++		t.Errorf("got %q", got)
++	}
++}
+-- 
+2.47.3
+

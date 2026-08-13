@@ -1,0 +1,2754 @@
+From 8314f7ca390b8c5610a921977a6b51acbbd87761 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 13 Aug 2026 14:38:55 +0800
+Subject: [PATCH 2/2] Add gNMI P0 authorization gate
+
+---
+ common_utils/context.go             |   9 +-
+ gnmi_server/authz_gate.go           | 369 ++++++++++++++
+ gnmi_server/authz_gate_test.go      | 514 ++++++++++++++++++++
+ gnmi_server/authz_normalize.go      | 713 ++++++++++++++++++++++++++++
+ gnmi_server/authz_normalize_test.go | 457 ++++++++++++++++++
+ gnmi_server/authz_subject.go        | 177 +++++++
+ gnmi_server/authz_subject_test.go   | 167 +++++++
+ gnmi_server/server.go               | 159 ++++---
+ 8 files changed, 2487 insertions(+), 78 deletions(-)
+ create mode 100644 gnmi_server/authz_gate.go
+ create mode 100644 gnmi_server/authz_gate_test.go
+ create mode 100644 gnmi_server/authz_normalize.go
+ create mode 100644 gnmi_server/authz_normalize_test.go
+ create mode 100644 gnmi_server/authz_subject.go
+ create mode 100644 gnmi_server/authz_subject_test.go
+
+diff --git a/common_utils/context.go b/common_utils/context.go
+index cfbdaf3..264b9ad 100644
+--- a/common_utils/context.go
++++ b/common_utils/context.go
+@@ -6,13 +6,20 @@ import (
+ 	"sync/atomic"
+ )
+ 
+-// AuthInfo holds data about the authenticated user
++// AuthInfo holds data about the authenticated user.
++//
++// Roles are authentication-chain facts (Linux groups, JWT claims, or
++// certificate mapping). They are not product authorization roles and must
++// not be copied into a SubjectContext or used as Provider role authority.
+ type AuthInfo struct {
+ 	// Username
+ 	User        string
+ 	AuthEnabled bool
+ 	// Roles
+ 	Roles []string
++	// Method is the authentication mechanism that succeeded (password, jwt,
++	// cert). It is not a product role.
++	Method string
+ }
+ 
+ // RequestContext holds metadata about REST request.
+diff --git a/gnmi_server/authz_gate.go b/gnmi_server/authz_gate.go
+new file mode 100644
+index 0000000..98fe198
+--- /dev/null
++++ b/gnmi_server/authz_gate.go
+@@ -0,0 +1,369 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package gnmi
++
++import (
++	"crypto/sha256"
++	"fmt"
++	"sort"
++
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
++	log "github.com/golang/glog"
++	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
++	"golang.org/x/net/context"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++// gnmiCallerID is the fixed caller identity for in-process gNMI
++// authorization requests. Executors must verify Evidence against this value.
++const gnmiCallerID = "gnmi-server"
++
++// AuthorizationGate is the gNMI-facing pre-backend authorization contract.
++//
++// Production wiring injects an adapter over authorization.Provider once
++// catalog, policy snapshot, bootstrap binding, evidence key, and audit sink
++// are available. Until then, NewDenyAllAuthorizationGate provides fail-close
++// behavior without inventing CONFIG_DB or bootstrap data sources.
++//
++// Implementations must not consult Linux groups, request metadata, JWT/cert
++// roles, or client self-reported roles as product role authority.
++type AuthorizationGate interface {
++	Authorize(req *authorization.AuthorizationRequest) (*authorization.Decision, error)
++	VerifyEvidence(
++		e *authorization.Evidence,
++		subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion string,
++	) error
++}
++
++// DenyAllAuthorizationGate is the default gate when production Provider
++// dependencies are not wired. Every call fails closed.
++type DenyAllAuthorizationGate struct{}
++
++// NewDenyAllAuthorizationGate returns a fail-close gate for unconfigured
++// gNMI processes.
++func NewDenyAllAuthorizationGate() AuthorizationGate {
++	return DenyAllAuthorizationGate{}
++}
++
++// Authorize always denies with PROVIDER_UNAVAILABLE.
++func (DenyAllAuthorizationGate) Authorize(req *authorization.AuthorizationRequest) (*authorization.Decision, error) {
++	corr := ""
++	if req != nil {
++		corr = req.CorrelationID
++	}
++	return &authorization.Decision{
++		Allowed:       false,
++		ReasonCode:    authorization.ReasonProviderUnavailable,
++		CorrelationID: corr,
++	}, nil
++}
++
++// VerifyEvidence always rejects; deny-all never issues usable evidence.
++func (DenyAllAuthorizationGate) VerifyEvidence(
++	e *authorization.Evidence,
++	subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion string,
++) error {
++	return fmt.Errorf("authorization provider unavailable")
++}
++
++// ProviderAuthorizationGate adapts a fully constructed authorization.Provider
++// for in-process gNMI use. Construction of Provider (catalogs, snapshot,
++// bootstrap, audit, signer key) remains the responsibility of production
++// wiring and is intentionally out of scope for this package.
++type ProviderAuthorizationGate struct {
++	Provider *authorization.Provider
++}
++
++// NewProviderAuthorizationGate wraps p. A nil provider yields DenyAll.
++func NewProviderAuthorizationGate(p *authorization.Provider) AuthorizationGate {
++	if p == nil {
++		return NewDenyAllAuthorizationGate()
++	}
++	return &ProviderAuthorizationGate{Provider: p}
++}
++
++// Authorize delegates to the unified Provider.
++func (g *ProviderAuthorizationGate) Authorize(req *authorization.AuthorizationRequest) (*authorization.Decision, error) {
++	if g == nil || g.Provider == nil {
++		return DenyAllAuthorizationGate{}.Authorize(req)
++	}
++	return g.Provider.Authorize(req)
++}
++
++// VerifyEvidence delegates to the unified Provider.
++func (g *ProviderAuthorizationGate) VerifyEvidence(
++	e *authorization.Evidence,
++	subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion string,
++) error {
++	if g == nil || g.Provider == nil {
++		return DenyAllAuthorizationGate{}.VerifyEvidence(e, subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion)
++	}
++	return g.Provider.VerifyEvidence(e, subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion)
++}
++
++func resolveAuthorizationGate(s *Server) AuthorizationGate {
++	if s == nil || s.config == nil || s.config.AuthzGate == nil {
++		return NewDenyAllAuthorizationGate()
++	}
++	return s.config.AuthzGate
++}
++
++// authorizeGet is the Provider front-gate for Server.Get. It must run after
++// a trusted SubjectContext exists and before any data client is created.
++// Every community backend (OTHERS, IsTargetDb, origin=sonic-db, translib)
++// is classified here. All paths are normalized first; any failure rejects
++// the whole request before Authorize is invoked.
++func (s *Server) authorizeGet(ctx context.Context, req *gnmipb.GetRequest, target, origin string) error {
++	subject, err := requireTrustedSubject(ctx)
++	if err != nil {
++		return err
++	}
++	if req == nil || len(req.GetPath()) == 0 {
++		return authzGRPCError(authorization.ReasonEntryNotFound)
++	}
++	if d := deniedBackendForRequest(target, origin, req.GetPrefix(), req.GetPath()); d != deniedBackendNone {
++		log.Warningf("[%s] Authorization denied: unregistered gNMI Get backend target=%q origin=%q class=%s",
++			subject.CorrelationID, target, origin, d)
++		return authzGRPCError(authorization.ReasonEntryNotFound)
++	}
++
++	prefix := req.GetPrefix()
++	norms := make([]*gnmiNormalizedRequest, 0, len(req.GetPath()))
++	for _, path := range req.GetPath() {
++		norm, nerr := normalizeGNMIGetPath(prefix, path)
++		if nerr != nil {
++			log.Warningf("[%s] Authorization Get normalization denied: %v", subject.CorrelationID, nerr)
++			return nerr
++		}
++		norms = append(norms, norm)
++	}
++
++	gate := resolveAuthorizationGate(s)
++	for _, norm := range norms {
++		if err := authorizeNormalized(gate, subject, norm); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++// authorizeSet is the Provider front-gate for Server.Set. It must run after
++// a trusted SubjectContext exists and before any write client is created.
++// Native MixedDbClient, DB targets, Delete, mixed objects, and unregistered
++// fields are rejected here. All Update/Replace values are normalized first;
++// Authorize runs only after every item is a registered Ethernet config/enabled
++// boolean.
++func (s *Server) authorizeSet(ctx context.Context, req *gnmipb.SetRequest, target, origin string) error {
++	subject, err := requireTrustedSubject(ctx)
++	if err != nil {
++		return err
++	}
++	if req == nil {
++		return authzGRPCError(authorization.ReasonEntryNotFound)
++	}
++	if d := deniedBackendForRequest(target, origin, req.GetPrefix(), collectSetPaths(req)); d != deniedBackendNone {
++		log.Warningf("[%s] Authorization denied: unregistered gNMI Set backend target=%q origin=%q class=%s",
++			subject.CorrelationID, target, origin, d)
++		return authzGRPCError(authorization.ReasonEntryNotFound)
++	}
++	if len(req.GetDelete()) > 0 {
++		log.Warningf("[%s] Authorization denied: gNMI Delete is not a P0 entry", subject.CorrelationID)
++		return authzGRPCError(authorization.ReasonEntryNotFound)
++	}
++	if len(req.GetUpdate()) == 0 && len(req.GetReplace()) == 0 {
++		return authzGRPCError(authorization.ReasonEntryNotFound)
++	}
++
++	type setItem struct {
++		path *gnmipb.Path
++		val  *gnmipb.TypedValue
++	}
++	var items []setItem
++	for _, u := range req.GetReplace() {
++		if u == nil {
++			return authzGRPCError(authorization.ReasonEntryNotFound)
++		}
++		items = append(items, setItem{path: u.GetPath(), val: u.GetVal()})
++	}
++	for _, u := range req.GetUpdate() {
++		if u == nil {
++			return authzGRPCError(authorization.ReasonEntryNotFound)
++		}
++		items = append(items, setItem{path: u.GetPath(), val: u.GetVal()})
++	}
++
++	prefix := req.GetPrefix()
++	norms := make([]*gnmiNormalizedRequest, 0, len(items))
++	for _, item := range items {
++		norm, nerr := normalizeGNMISetUpdate(prefix, item.path, item.val)
++		if nerr != nil {
++			log.Warningf("[%s] Authorization Set normalization denied: %v", subject.CorrelationID, nerr)
++			return nerr
++		}
++		norms = append(norms, norm)
++	}
++
++	gate := resolveAuthorizationGate(s)
++	for _, norm := range norms {
++		if err := authorizeNormalized(gate, subject, norm); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
++func requireTrustedSubject(ctx context.Context) (*authorization.SubjectContext, error) {
++	sc := subjectFromContext(ctx)
++	if sc == nil {
++		log.Warningf("Authorization fail-close: no trusted subject")
++		return nil, authzGRPCError(authorization.ReasonSubjectInvalid)
++	}
++	if err := sc.Validate(); err != nil {
++		log.Warningf("[%s] Authorization fail-close: invalid subject: %v", sc.CorrelationID, err)
++		return nil, authzGRPCError(authorization.ReasonSubjectInvalid)
++	}
++	return sc, nil
++}
++
++func authorizeNormalized(gate AuthorizationGate, subject *authorization.SubjectContext, norm *gnmiNormalizedRequest) error {
++	if gate == nil {
++		log.Warningf("[%s] Authorization fail-close: no authorization gate", subject.CorrelationID)
++		return authzGRPCError(authorization.ReasonProviderUnavailable)
++	}
++	if norm == nil {
++		return authzGRPCError(authorization.ReasonEntryNotFound)
++	}
++
++	req := &authorization.AuthorizationRequest{
++		Subject:         subject,
++		CallerID:        gnmiCallerID,
++		EntryType:       authorization.EntryTypeGNMI,
++		EntryID:         norm.EntryID,
++		ProtocolOp:      norm.ProtocolOp,
++		NormalizedPath:  norm.NormalizedPath,
++		RequestedFields: append([]string(nil), norm.RequestedFields...),
++		Scope:           norm.Scope,
++		RequestDigest:   norm.RequestDigest,
++		CorrelationID:   subject.CorrelationID,
++	}
++
++	decision, err := gate.Authorize(req)
++	if err != nil {
++		log.Warningf("[%s] Authorization gate error: %v", subject.CorrelationID, err)
++		return authzGRPCError(authorization.ReasonProviderUnavailable)
++	}
++	if decision == nil {
++		log.Warningf("[%s] Authorization gate returned nil decision", subject.CorrelationID)
++		return authzGRPCError(authorization.ReasonProviderUnavailable)
++	}
++	if !decision.Allowed {
++		reason := decision.ReasonCode
++		if reason == "" {
++			reason = authorization.ReasonDefaultDeny
++		}
++		log.Warningf("[%s] Authorization denied: reason=%s entry=%s subject=%s",
++			subject.CorrelationID, reason, norm.EntryID, subject.SubjectID)
++		return authzGRPCError(reason)
++	}
++	if decision.Evidence == nil {
++		log.Warningf("[%s] Authorization allow without evidence (fail-close)", subject.CorrelationID)
++		return authzGRPCError(authorization.ReasonEvidenceInvalid)
++	}
++	if !evidenceMatchesDecision(decision, norm, subject.SubjectID, subject.CorrelationID) {
++		log.Warningf("[%s] Authorization evidence does not match allow decision", subject.CorrelationID)
++		return authzGRPCError(authorization.ReasonEvidenceInvalid)
++	}
++
++	scopeDig := gnmiScopeDigest(norm.Scope)
++	if err := gate.VerifyEvidence(
++		decision.Evidence,
++		subject.SubjectID,
++		gnmiCallerID,
++		norm.EntryID,
++		scopeDig,
++		norm.RequestDigest,
++		decision.PolicyVersion,
++	); err != nil {
++		log.Warningf("[%s] Evidence verification failed: %v", subject.CorrelationID, err)
++		return authzGRPCError(authorization.ReasonEvidenceInvalid)
++	}
++
++	log.Infof("[%s] Authorization allowed: entry=%s caps=%v policy=%s",
++		subject.CorrelationID, norm.EntryID, decision.CapabilityIDs, decision.PolicyVersion)
++	return nil
++}
++
++func evidenceMatchesDecision(decision *authorization.Decision, norm *gnmiNormalizedRequest, subjectID, correlationID string) bool {
++	if decision == nil || decision.Evidence == nil || norm == nil {
++		return false
++	}
++	e := decision.Evidence
++	if e.CorrelationID != correlationID || decision.CorrelationID != correlationID {
++		return false
++	}
++	if e.EntryID != norm.EntryID || e.RequestDigest != norm.RequestDigest {
++		return false
++	}
++	if e.SubjectID != subjectID || e.CallerID != gnmiCallerID {
++		return false
++	}
++	if decision.PolicyVersion == "" || e.PolicyVersion != decision.PolicyVersion {
++		return false
++	}
++	if decision.Scope != norm.Scope || e.ScopeDigest != gnmiScopeDigest(decision.Scope) {
++		return false
++	}
++	want := append([]string(nil), decision.CapabilityIDs...)
++	got := append([]string(nil), e.CapabilityIDs...)
++	sort.Strings(want)
++	sort.Strings(got)
++	if len(want) == 0 || len(want) != len(got) {
++		return false
++	}
++	for i := range want {
++		if want[i] != got[i] {
++			return false
++		}
++	}
++	return true
++}
++
++func authzGRPCError(reason authorization.ReasonCode) error {
++	switch reason {
++	case authorization.ReasonSubjectInvalid:
++		return status.Error(codes.Unauthenticated, "authentication required")
++	default:
++		// Unregistered path/method/field/scope and policy denies share a
++		// stable external message. Detailed reason codes stay in audit.
++		return status.Error(codes.PermissionDenied, "access denied")
++	}
++}
++
++func errGNMIEntryNotFound() error {
++	return authzGRPCError(authorization.ReasonEntryNotFound)
++}
++
++// gnmiScopeDigest mirrors authorization.digestString for Evidence checks
++// without depending on unexported core helpers.
++func gnmiScopeDigest(scope string) string {
++	h := sha256.Sum256([]byte(scope))
++	return fmt.Sprintf("%x", h[:8])
++}
+diff --git a/gnmi_server/authz_gate_test.go b/gnmi_server/authz_gate_test.go
+new file mode 100644
+index 0000000..eee1701
+--- /dev/null
++++ b/gnmi_server/authz_gate_test.go
+@@ -0,0 +1,514 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package gnmi
++
++import (
++	"fmt"
++	"testing"
++	"time"
++
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
++	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
++	"golang.org/x/net/context"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++func TestResolveAuthorizationGate_NilIsDenyAll(t *testing.T) {
++	if _, ok := resolveAuthorizationGate(nil).(DenyAllAuthorizationGate); !ok {
++		t.Fatal("nil server must resolve to deny-all")
++	}
++	if _, ok := resolveAuthorizationGate(&Server{config: &Config{}}).(DenyAllAuthorizationGate); !ok {
++		t.Fatal("nil AuthzGate must resolve to deny-all")
++	}
++}
++
++func TestDenyAllAuthorizationGate(t *testing.T) {
++	g := NewDenyAllAuthorizationGate()
++	d, err := g.Authorize(&authorization.AuthorizationRequest{CorrelationID: "c1"})
++	if err != nil {
++		t.Fatalf("Authorize error: %v", err)
++	}
++	if d.Allowed {
++		t.Fatal("deny-all must not allow")
++	}
++	if d.ReasonCode != authorization.ReasonProviderUnavailable {
++		t.Errorf("reason=%s", d.ReasonCode)
++	}
++	if err := g.VerifyEvidence(nil, "", "", "", "", "", ""); err == nil {
++		t.Fatal("deny-all VerifyEvidence must fail")
++	}
++}
++
++func TestNewProviderAuthorizationGate_NilFallsBackToDenyAll(t *testing.T) {
++	g := NewProviderAuthorizationGate(nil)
++	d, err := g.Authorize(&authorization.AuthorizationRequest{})
++	if err != nil {
++		t.Fatalf("Authorize error: %v", err)
++	}
++	if d.Allowed {
++		t.Fatal("nil provider adapter must deny")
++	}
++}
++
++func TestSubscribeRemainsRejectedAtRPCBoundary(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: NewDenyAllAuthorizationGate()}}
++	err := s.Subscribe(nil)
++	if err == nil {
++		t.Fatal("Subscribe must remain rejected")
++	}
++	st, ok := status.FromError(err)
++	if !ok || st.Code() != codes.Unimplemented {
++		t.Fatalf("Subscribe err=%v", err)
++	}
++	if st.Message() != "gNMI Subscribe is not supported" {
++		t.Fatalf("Subscribe message=%q", st.Message())
++	}
++}
++
++func TestAuthorizeGet_NoSubjectFailClose(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: NewDenyAllAuthorizationGate()}}
++	req := &gnmipb.GetRequest{
++		Path: []*gnmipb.Path{gnmiPath(gnmiElem("openconfig-system:system"), gnmiElem("state"), gnmiElem("hostname"))},
++	}
++	err := s.authorizeGet(context.Background(), req, "", "")
++	assertGNMIDenied(t, err, codes.Unauthenticated)
++}
++
++func TestAuthorizeGet_DenyAllWithSubject(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: NewDenyAllAuthorizationGate()}}
++	sc := testGNMISubject(t, "bob", "GNMI-deny")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.GetRequest{
++		Path: []*gnmipb.Path{gnmiPath(gnmiElem("openconfig-system:system"), gnmiElem("state"), gnmiElem("hostname"))},
++	}
++	err := s.authorizeGet(ctx, req, "", "")
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestAuthorizeGet_RejectNativeOrigin(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: &allowGate{}}}
++	sc := testGNMISubject(t, "bob", "GNMI-native")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.GetRequest{
++		Prefix: &gnmipb.Path{Origin: "sonic-db"},
++		Path:   []*gnmipb.Path{gnmiPath(gnmiElem("CONFIG_DB"), gnmiElem("PORT"))},
++	}
++	err := s.authorizeGet(ctx, req, "", "sonic-db")
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestAuthorizeGet_RejectDBTarget(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: &allowGate{}}}
++	sc := testGNMISubject(t, "bob", "GNMI-db")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.GetRequest{
++		Prefix: &gnmipb.Path{Target: "CONFIG_DB"},
++		Path:   []*gnmipb.Path{gnmiPath(gnmiElem("PORT"))},
++	}
++	err := s.authorizeGet(ctx, req, "CONFIG_DB", "")
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestAuthorizeGet_RejectOTHERSTarget(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: &allowGate{}}}
++	sc := testGNMISubject(t, "bob", "GNMI-others")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.GetRequest{
++		Prefix: &gnmipb.Path{Target: "OTHERS"},
++		Path:   []*gnmipb.Path{gnmiPath(gnmiElem("proc"))},
++	}
++	err := s.authorizeGet(ctx, req, "OTHERS", "")
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestAuthorizeGet_UnregisteredPathWithAllowGate(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: &allowGate{}}}
++	sc := testGNMISubject(t, "bob", "GNMI-path")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.GetRequest{
++		Path: []*gnmipb.Path{gnmiPath(gnmiElem("openconfig-acl:acl"))},
++	}
++	err := s.authorizeGet(ctx, req, "", "")
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestAuthorizeGet_AllowGateAndEvidence(t *testing.T) {
++	gate := &allowGate{}
++	s := &Server{config: &Config{AuthzGate: gate}}
++	sc := testGNMISubject(t, "bob", "GNMI-allow")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.GetRequest{
++		Path: []*gnmipb.Path{gnmiPath(gnmiElem("openconfig-system:system"), gnmiElem("state"), gnmiElem("hostname"))},
++	}
++	if err := s.authorizeGet(ctx, req, "", ""); err != nil {
++		t.Fatalf("expected allow path to pass gate: %v", err)
++	}
++	if gate.authorizeCalls != 1 {
++		t.Errorf("Authorize calls=%d", gate.authorizeCalls)
++	}
++	if gate.verifyCalls != 1 {
++		t.Errorf("VerifyEvidence calls=%d", gate.verifyCalls)
++	}
++	if gate.lastReq == nil || gate.lastReq.CallerID != gnmiCallerID {
++		t.Fatal("caller_id not bound")
++	}
++	if gate.lastReq.EntryType != authorization.EntryTypeGNMI {
++		t.Errorf("entry type=%s", gate.lastReq.EntryType)
++	}
++}
++
++func TestAuthorizeGet_TwoRegisteredPathsAuthorizeEach(t *testing.T) {
++	gate := &allowGate{}
++	s := &Server{config: &Config{AuthzGate: gate}}
++	sc := testGNMISubject(t, "bob", "GNMI-two")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.GetRequest{
++		Path: []*gnmipb.Path{
++			gnmiPath(gnmiElem("openconfig-system:system"), gnmiElem("state"), gnmiElem("hostname")),
++			gnmiPath(
++				gnmiElem("openconfig-interfaces:interfaces"),
++				gnmiElem("interface", "name", "Ethernet0"),
++				gnmiElem("state"),
++				gnmiElem("oper-status"),
++			),
++		},
++	}
++	if err := s.authorizeGet(ctx, req, "", ""); err != nil {
++		t.Fatalf("two registered Gets: %v", err)
++	}
++	if gate.authorizeCalls != 2 || gate.verifyCalls != 2 {
++		t.Errorf("calls authorize=%d verify=%d", gate.authorizeCalls, gate.verifyCalls)
++	}
++}
++
++func TestAuthorizeGet_MultiPathOneUnregisteredRejectsAll(t *testing.T) {
++	gate := &allowGate{}
++	s := &Server{config: &Config{AuthzGate: gate}}
++	sc := testGNMISubject(t, "bob", "GNMI-multi")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.GetRequest{
++		Path: []*gnmipb.Path{
++			gnmiPath(gnmiElem("openconfig-system:system"), gnmiElem("state"), gnmiElem("hostname")),
++			gnmiPath(gnmiElem("openconfig-system:system"), gnmiElem("processes")),
++		},
++	}
++	err := s.authorizeGet(ctx, req, "", "")
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++	if gate.authorizeCalls != 0 {
++		t.Fatalf("must not Authorize any path when another path fails normalization; calls=%d", gate.authorizeCalls)
++	}
++}
++
++func TestAuthorizeGet_EvidenceVerifyFailure(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: &allowGate{failVerify: true}}}
++	sc := testGNMISubject(t, "bob", "GNMI-ev")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.GetRequest{
++		Path: []*gnmipb.Path{gnmiPath(gnmiElem("openconfig-system:system"), gnmiElem("state"), gnmiElem("hostname"))},
++	}
++	err := s.authorizeGet(ctx, req, "", "")
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestAuthorizeGet_EvidenceDecisionMismatch(t *testing.T) {
++	gate := &allowGate{tamperEvidence: true}
++	s := &Server{config: &Config{AuthzGate: gate}}
++	sc := testGNMISubject(t, "bob", "GNMI-mismatch")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.GetRequest{
++		Path: []*gnmipb.Path{gnmiPath(gnmiElem("openconfig-system:system"), gnmiElem("state"), gnmiElem("hostname"))},
++	}
++	err := s.authorizeGet(ctx, req, "", "")
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++	if gate.verifyCalls != 0 {
++		t.Fatal("mismatched evidence must be rejected before Provider verification")
++	}
++}
++
++func TestAuthorizeSet_RejectDelete(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: &allowGate{}}}
++	sc := testGNMISubject(t, "bob", "GNMI-del")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.SetRequest{
++		Delete: []*gnmipb.Path{
++			gnmiPath(
++				gnmiElem("openconfig-interfaces:interfaces"),
++				gnmiElem("interface", "name", "Ethernet0"),
++				gnmiElem("config"),
++				gnmiElem("enabled"),
++			),
++		},
++	}
++	err := s.authorizeSet(ctx, req, "", "")
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestAuthorizeSet_RejectNative(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: &allowGate{}}}
++	sc := testGNMISubject(t, "bob", "GNMI-set-native")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.SetRequest{
++		Prefix: &gnmipb.Path{Origin: "sonic-db"},
++		Update: []*gnmipb.Update{{
++			Path: gnmiPath(gnmiElem("CONFIG_DB"), gnmiElem("PORT"), gnmiElem("Ethernet0")),
++			Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_JsonIetfVal{JsonIetfVal: []byte(`{"admin_status":"up"}`)}},
++		}},
++	}
++	err := s.authorizeSet(ctx, req, "", "sonic-db")
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestAuthorizeSet_AllowRegisteredEnabled(t *testing.T) {
++	gate := &allowGate{}
++	s := &Server{config: &Config{AuthzGate: gate}}
++	sc := testGNMISubject(t, "bob", "GNMI-set-ok")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.SetRequest{
++		Update: []*gnmipb.Update{{
++			Path: gnmiPath(
++				gnmiElem("openconfig-interfaces:interfaces"),
++				gnmiElem("interface", "name", "Ethernet0"),
++				gnmiElem("config"),
++				gnmiElem("enabled"),
++			),
++			Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_BoolVal{BoolVal: false}},
++		}},
++	}
++	if err := s.authorizeSet(ctx, req, "", ""); err != nil {
++		t.Fatalf("expected registered Set to pass allow gate: %v", err)
++	}
++	if gate.authorizeCalls != 1 || gate.verifyCalls != 1 {
++		t.Errorf("calls authorize=%d verify=%d", gate.authorizeCalls, gate.verifyCalls)
++	}
++	if gate.lastReq.Scope != "Ethernet0" || gate.lastReq.EntryID != "gnmi.interface.admin-state" {
++		t.Errorf("req=%+v", gate.lastReq)
++	}
++}
++
++func TestAuthorizeSet_ReplaceAlsoAllowed(t *testing.T) {
++	gate := &allowGate{}
++	s := &Server{config: &Config{AuthzGate: gate}}
++	sc := testGNMISubject(t, "bob", "GNMI-set-rep")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.SetRequest{
++		Replace: []*gnmipb.Update{{
++			Path: gnmiPath(
++				gnmiElem("openconfig-interfaces:interfaces"),
++				gnmiElem("interface", "name", "Ethernet8"),
++				gnmiElem("config"),
++				gnmiElem("enabled"),
++			),
++			Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_JsonIetfVal{JsonIetfVal: []byte(`true`)}},
++		}},
++	}
++	if err := s.authorizeSet(ctx, req, "", ""); err != nil {
++		t.Fatalf("replace: %v", err)
++	}
++}
++
++func TestAuthorizeSet_NoSubjectFailClose(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: &allowGate{}}}
++	req := &gnmipb.SetRequest{
++		Update: []*gnmipb.Update{{
++			Path: gnmiPath(
++				gnmiElem("openconfig-interfaces:interfaces"),
++				gnmiElem("interface", "name", "Ethernet0"),
++				gnmiElem("config"),
++				gnmiElem("enabled"),
++			),
++			Val: &gnmipb.TypedValue{Value: &gnmipb.TypedValue_BoolVal{BoolVal: true}},
++		}},
++	}
++	err := s.authorizeSet(context.Background(), req, "", "")
++	assertGNMIDenied(t, err, codes.Unauthenticated)
++}
++
++func TestAuthzGRPCError_NoCatalogLeak(t *testing.T) {
++	err := authzGRPCError(authorization.ReasonEntryNotFound)
++	st, ok := status.FromError(err)
++	if !ok {
++		t.Fatalf("type %T", err)
++	}
++	if st.Code() != codes.PermissionDenied || st.Message() != "access denied" {
++		t.Fatalf("code/msg=%v %q", st.Code(), st.Message())
++	}
++}
++
++func TestServerGet_NoAuthFailsClosedBeforeBackend(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: NewDenyAllAuthorizationGate()}}
++	req := &gnmipb.GetRequest{
++		Encoding: gnmipb.Encoding_JSON_IETF,
++		Path:     []*gnmipb.Path{gnmiPath(gnmiElem("openconfig-system:system"), gnmiElem("state"))},
++	}
++	_, err := s.Get(context.Background(), req)
++	assertGNMIDenied(t, err, codes.Unauthenticated)
++}
++
++func TestServerGet_NativeOriginWithoutAuthFailsAtSubject(t *testing.T) {
++	// Injected subjects cannot skip authenticate. AuthEnabled=false fail-closes
++	// before backend classification or NewTranslClient / NewMixedDbClient.
++	s := &Server{config: &Config{AuthzGate: &allowGate{}}}
++	sc := testGNMISubject(t, "bob", "GNMI-get-native")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.GetRequest{
++		Encoding: gnmipb.Encoding_JSON_IETF,
++		Prefix:   &gnmipb.Path{Origin: "sonic-db"},
++		Path:     []*gnmipb.Path{gnmiPath(gnmiElem("CONFIG_DB"))},
++	}
++	_, err := s.Get(ctx, req)
++	assertGNMIDenied(t, err, codes.Unauthenticated)
++}
++
++func TestAuthorizeGet_PathLevelNativeOrigin(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: &allowGate{}}}
++	sc := testGNMISubject(t, "bob", "GNMI-path-native")
++	ctx := contextWithSubject(context.Background(), sc)
++	nativePath := gnmiPath(gnmiElem("CONFIG_DB"), gnmiElem("PORT"))
++	nativePath.Origin = "sonic-db"
++	req := &gnmipb.GetRequest{
++		Prefix: &gnmipb.Path{Origin: "openconfig"},
++		Path:   []*gnmipb.Path{nativePath},
++	}
++	err := s.authorizeGet(ctx, req, "", "openconfig")
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestAuthorizeSet_RejectDBTarget(t *testing.T) {
++	s := &Server{config: &Config{AuthzGate: &allowGate{}}}
++	sc := testGNMISubject(t, "bob", "GNMI-set-db")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.SetRequest{
++		Prefix: &gnmipb.Path{Target: "CONFIG_DB"},
++		Update: []*gnmipb.Update{{
++			Path: gnmiPath(gnmiElem("PORT"), gnmiElem("Ethernet0")),
++			Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_JsonIetfVal{JsonIetfVal: []byte(`{}`)}},
++		}},
++	}
++	err := s.authorizeSet(ctx, req, "CONFIG_DB", "")
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestServerSet_NativeOriginDeniedBeforeClient(t *testing.T) {
++	s := &Server{
++		config: &Config{
++			EnableTranslibWrite: true,
++			EnableNativeWrite:   true,
++			AuthzGate:           &allowGate{},
++		},
++		ReqFromMaster: ReqFromMasterDisabledMA,
++	}
++	sc := testGNMISubject(t, "bob", "GNMI-set-native-rpc")
++	ctx := contextWithSubject(context.Background(), sc)
++	req := &gnmipb.SetRequest{
++		Prefix: &gnmipb.Path{Origin: "sonic-db"},
++		Update: []*gnmipb.Update{{
++			Path: gnmiPath(gnmiElem("CONFIG_DB"), gnmiElem("PORT")),
++			Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_JsonIetfVal{JsonIetfVal: []byte(`{}`)}},
++		}},
++	}
++	_, err := s.Set(ctx, req)
++	assertGNMIDenied(t, err, codes.Unauthenticated)
++}
++
++func testGNMISubject(t *testing.T, username, correlationID string) *authorization.SubjectContext {
++	t.Helper()
++	sc := &authorization.SubjectContext{
++		SubjectID:            "local|default|" + username,
++		IdentitySource:       authorization.IdentitySourceLocal,
++		Realm:                "default",
++		Username:             username,
++		LocalUID:             1000,
++		LocalGID:             1000,
++		AuthenticationMethod: "test",
++		SessionID:            "test-session",
++		CorrelationID:        correlationID,
++		EntryType:            authorization.EntryTypeGNMI,
++		SourceAddress:        "127.0.0.1",
++		ConsoleTrust:         authorization.ConsoleTrustNotConsole,
++		AuthenticatedAt:      time.Now().UTC(),
++		Issuer:               gnmiSubjectIssuer,
++	}
++	if err := sc.Validate(); err != nil {
++		t.Fatalf("test subject: %v", err)
++	}
++	return sc
++}
++
++// allowGate is a test double that allows and issues a minimal evidence object.
++// It is not a production Provider and does not invent policy data sources.
++type allowGate struct {
++	authorizeCalls int
++	verifyCalls    int
++	failVerify     bool
++	tamperEvidence bool
++	lastReq        *authorization.AuthorizationRequest
++}
++
++func (g *allowGate) Authorize(req *authorization.AuthorizationRequest) (*authorization.Decision, error) {
++	g.authorizeCalls++
++	g.lastReq = req
++	now := time.Now()
++	decision := &authorization.Decision{
++		Allowed:       true,
++		CapabilityIDs: []string{"system.status.read"},
++		Scope:         req.Scope,
++		PolicyVersion: "test-policy",
++		CorrelationID: req.CorrelationID,
++		Evidence: &authorization.Evidence{
++			EvidenceID:    "ev-test",
++			SubjectID:     req.Subject.SubjectID,
++			CallerID:      req.CallerID,
++			EntryID:       req.EntryID,
++			CapabilityIDs: []string{"system.status.read"},
++			ScopeDigest:   gnmiScopeDigest(req.Scope),
++			RequestDigest: req.RequestDigest,
++			PolicyVersion: "test-policy",
++			IssuedAt:      now,
++			ExpiresAt:     now.Add(30 * time.Second),
++			CorrelationID: req.CorrelationID,
++			IntegrityTag:  "test",
++		},
++	}
++	if g.tamperEvidence {
++		decision.Evidence.CapabilityIDs = []string{"diagnostics.ping.execute"}
++	}
++	return decision, nil
++}
++
++func (g *allowGate) VerifyEvidence(
++	e *authorization.Evidence,
++	subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion string,
++) error {
++	g.verifyCalls++
++	if g.failVerify {
++		return fmt.Errorf("forced evidence failure")
++	}
++	if e == nil {
++		return fmt.Errorf("nil evidence")
++	}
++	if e.SubjectID != subjectID || e.CallerID != callerID || e.EntryID != entryID {
++		return fmt.Errorf("context mismatch")
++	}
++	if e.ScopeDigest != scopeDigest || e.RequestDigest != requestDigest || e.PolicyVersion != policyVersion {
++		return fmt.Errorf("digest/version mismatch")
++	}
++	return nil
++}
+diff --git a/gnmi_server/authz_normalize.go b/gnmi_server/authz_normalize.go
+new file mode 100644
+index 0000000..56b819d
+--- /dev/null
++++ b/gnmi_server/authz_normalize.go
+@@ -0,0 +1,713 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package gnmi
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"regexp"
++	"sort"
++	"strings"
++
++	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
++	sdc "github.com/sonic-net/sonic-gnmi/sonic_data_client"
++)
++
++// gnmiNormalizedRequest is the adapter-local view of one gNMI path after
++// path/field/scope normalization against the P0 EntryMapping catalog.
++type gnmiNormalizedRequest struct {
++	EntryID         string
++	ProtocolOp      string
++	NormalizedPath  string
++	RequestedFields []string
++	Scope           string
++	RequestDigest   string
++}
++
++// gnmiEntrySpec is the subset of EntryMapping needed for gNMI normalization.
++// Values match the P0 catalog selectors in authorization.NewEntryMappingCatalog.
++type gnmiEntrySpec struct {
++	EntryID          string
++	Selector         string
++	ProtocolOp       string
++	AllowedFields    []string
++	ScopeParserID    string
++	ConstrainBareGet bool
++}
++
++// p0GNMIEntries is the static P0 gNMI registration used for fail-close
++// matching before Provider evaluation. Keep in lock-step with
++// authorization/entry_mapping.go gNMI rows.
++var p0GNMIEntries = []gnmiEntrySpec{
++	{
++		EntryID:          "gnmi.system.status",
++		Selector:         "/openconfig-system:system/state",
++		ProtocolOp:       "Get",
++		AllowedFields:    []string{"hostname", "current-time", "boot-time", "cpus", "memory"},
++		ScopeParserID:    "system-global",
++		ConstrainBareGet: true,
++	},
++	{
++		EntryID:          "gnmi.interface.status",
++		Selector:         "/openconfig-interfaces:interfaces/interface/state",
++		ProtocolOp:       "Get",
++		AllowedFields:    []string{"name", "description", "admin-status", "oper-status", "speed", "mtu"},
++		ScopeParserID:    "interface-name",
++		ConstrainBareGet: true,
++	},
++	{
++		EntryID:       "gnmi.interface.admin-state",
++		Selector:      "/openconfig-interfaces:interfaces/interface/config/enabled",
++		ProtocolOp:    "Set",
++		AllowedFields: []string{"enabled"},
++		ScopeParserID: "interface-name",
++	},
++	{
++		EntryID:          "gnmi.authorization.self-effective",
++		Selector:         "/sonic-authorization:authorization/state/self-effective-permissions",
++		ProtocolOp:       "Get",
++		AllowedFields:    []string{"capability", "effect", "source-type"},
++		ScopeParserID:    "self-only",
++		ConstrainBareGet: true,
++	},
++}
++
++var ethernetNameExpr = regexp.MustCompile(`^Ethernet[0-9]+(?:/[0-9]+)?$`)
++
++// deniedGNMIBackend explains why a request cannot enter any Server.Get/Set
++// backend, including the community native / DB / OTHERS branches.
++type deniedGNMIBackend string
++
++const (
++	deniedBackendNone     deniedGNMIBackend = ""
++	deniedBackendNative   deniedGNMIBackend = "native"
++	deniedBackendDBTarget deniedGNMIBackend = "db-target"
++	deniedBackendOthers   deniedGNMIBackend = "others"
++)
++
++// classifyGNMIBackend uses the same predicates as community Server.Get/Set
++// client selection: OTHERS, sdc.IsTargetDb, then origin=sonic-db/native.
++func classifyGNMIBackend(target, origin string) deniedGNMIBackend {
++	if target == "OTHERS" {
++		return deniedBackendOthers
++	}
++	if _, ok, _, _ := sdc.IsTargetDb(target); ok {
++		return deniedBackendDBTarget
++	}
++	if IsNativeOrigin(origin) {
++		return deniedBackendNative
++	}
++	return deniedBackendNone
++}
++
++// deniedBackendForRequest rejects any request that would have entered the
++// community OTHERS / DbClient / MixedDbClient (native sonic-db) branches.
++// Prefix and every path are inspected so a mixed request cannot hide a
++// native/DB target behind an OpenConfig prefix.
++func deniedBackendForRequest(target, origin string, prefix *gnmipb.Path, paths []*gnmipb.Path) deniedGNMIBackend {
++	if d := classifyGNMIBackend(target, origin); d != deniedBackendNone {
++		return d
++	}
++	if d := classifyGNMIBackend(pathTarget(prefix), pathOrigin(prefix)); d != deniedBackendNone {
++		return d
++	}
++	for _, p := range paths {
++		if d := classifyGNMIBackend(pathTarget(p), pathOrigin(p)); d != deniedBackendNone {
++			return d
++		}
++	}
++	return deniedBackendNone
++}
++
++func pathTarget(p *gnmipb.Path) string {
++	if p == nil {
++		return ""
++	}
++	return p.GetTarget()
++}
++
++func pathOrigin(p *gnmipb.Path) string {
++	if p == nil {
++		return ""
++	}
++	return p.GetOrigin()
++}
++
++func extractTargetOrigin(prefix *gnmipb.Path, paths []*gnmipb.Path) (string, string, error) {
++	target := ""
++	origin := ""
++	if prefix != nil {
++		target = prefix.GetTarget()
++		origin = prefix.GetOrigin()
++	}
++	if origin == "" {
++		var err error
++		origin, err = ParseOrigin(paths)
++		if err != nil {
++			return "", "", err
++		}
++	}
++	if origin == "" {
++		for _, p := range paths {
++			if p != nil && p.GetOrigin() != "" {
++				origin = p.GetOrigin()
++				break
++			}
++		}
++	}
++	return target, origin, nil
++}
++
++func collectSetPaths(req *gnmipb.SetRequest) []*gnmipb.Path {
++	if req == nil {
++		return nil
++	}
++	var paths []*gnmipb.Path
++	paths = append(paths, req.GetDelete()...)
++	for _, u := range req.GetReplace() {
++		if u != nil {
++			paths = append(paths, u.GetPath())
++		}
++	}
++	for _, u := range req.GetUpdate() {
++		if u != nil {
++			paths = append(paths, u.GetPath())
++		}
++	}
++	return paths
++}
++
++// normalizeGNMIGetPath converts one Get path into a catalog-aligned
++// authorization input. Unregistered path/field/scope is rejected as a whole.
++func normalizeGNMIGetPath(prefix, path *gnmipb.Path) (*gnmiNormalizedRequest, error) {
++	full, err := mergeGNMIPath(prefix, path)
++	if err != nil {
++		return nil, err
++	}
++	return normalizeAgainstCatalog(full, "Get", nil)
++}
++
++// normalizeGNMISetUpdate converts one Set Update/Replace into a catalog-aligned
++// authorization input. Delete is rejected by the caller. Value must be a
++// boolean enabled payload for the registered admin-state entry.
++func normalizeGNMISetUpdate(prefix, path *gnmipb.Path, val *gnmipb.TypedValue) (*gnmiNormalizedRequest, error) {
++	full, err := mergeGNMIPath(prefix, path)
++	if err != nil {
++		return nil, err
++	}
++	return normalizeAgainstCatalog(full, "Set", val)
++}
++
++func normalizeAgainstCatalog(full *gnmipb.Path, protocolOp string, val *gnmipb.TypedValue) (*gnmiNormalizedRequest, error) {
++	stripped, keys, err := gnmiPathToSelectorAndKeys(full)
++	if err != nil {
++		return nil, err
++	}
++	if stripped == "" || stripped == "/" {
++		return nil, errGNMIEntryNotFound()
++	}
++
++	spec, remainder, ok := matchGNMIEntry(stripped, protocolOp)
++	if !ok || spec == nil {
++		return nil, errGNMIEntryNotFound()
++	}
++
++	if spec.ScopeParserID == "self-only" {
++		if err := rejectSelfQueryIdentity(full, keys); err != nil {
++			return nil, err
++		}
++	}
++
++	fields, err := collectGNMIFields(remainder, spec, protocolOp)
++	if err != nil {
++		return nil, err
++	}
++	if err := validateFieldsExact(fields, spec.AllowedFields); err != nil {
++		return nil, err
++	}
++	if protocolOp == "Get" && len(fields) == 0 && spec.ConstrainBareGet {
++		fields = uniqueSorted(spec.AllowedFields)
++	}
++	if protocolOp == "Set" {
++		if len(spec.AllowedFields) == 0 {
++			return nil, errGNMIEntryNotFound()
++		}
++		if len(fields) == 0 {
++			fields = uniqueSorted(spec.AllowedFields)
++		}
++		if err := validateGNMIWriteValue(spec, val); err != nil {
++			return nil, err
++		}
++	}
++
++	scope, err := parseGNMIScope(spec.ScopeParserID, full, keys)
++	if err != nil {
++		return nil, err
++	}
++
++	digest := computeGNMIRequestDigest(protocolOp, spec.Selector, fields, val, scope)
++	return &gnmiNormalizedRequest{
++		EntryID:         spec.EntryID,
++		ProtocolOp:      protocolOp,
++		NormalizedPath:  spec.Selector,
++		RequestedFields: fields,
++		Scope:           scope,
++		RequestDigest:   digest,
++	}, nil
++}
++
++func matchGNMIEntry(stripped, protocolOp string) (*gnmiEntrySpec, string, bool) {
++	strippedBare := stripModulePrefixes(stripped)
++	for i := range p0GNMIEntries {
++		e := &p0GNMIEntries[i]
++		if e.ProtocolOp != protocolOp {
++			continue
++		}
++		if rem, ok := remainderAfterSelector(stripped, e.Selector); ok {
++			return e, rem, true
++		}
++		if rem, ok := remainderAfterSelector(strippedBare, stripModulePrefixes(e.Selector)); ok {
++			return e, rem, true
++		}
++	}
++	return nil, "", false
++}
++
++func remainderAfterSelector(path, selector string) (string, bool) {
++	if path == selector {
++		return "", true
++	}
++	prefix := selector + "/"
++	if strings.HasPrefix(path, prefix) {
++		return path[len(prefix):], true
++	}
++	return "", false
++}
++
++func collectGNMIFields(remainder string, spec *gnmiEntrySpec, protocolOp string) ([]string, error) {
++	if remainder == "" {
++		return nil, nil
++	}
++	var fields []string
++	for _, seg := range strings.Split(remainder, "/") {
++		if seg == "" {
++			continue
++		}
++		fields = append(fields, stripModulePrefix(seg))
++	}
++	if protocolOp == "Set" && spec != nil && len(spec.AllowedFields) == 1 &&
++		len(fields) == 1 && fields[0] == spec.AllowedFields[0] {
++		// Path repeated the registered leaf already present in the selector.
++		return uniqueSorted(spec.AllowedFields), nil
++	}
++	if protocolOp == "Set" && remainder != "" {
++		// Set may only target the registered leaf path itself.
++		return nil, errGNMIEntryNotFound()
++	}
++	return uniqueSorted(fields), nil
++}
++
++func validateGNMIWriteValue(spec *gnmiEntrySpec, val *gnmipb.TypedValue) error {
++	if spec.EntryID != "gnmi.interface.admin-state" {
++		return errGNMIEntryNotFound()
++	}
++	if val == nil {
++		return errGNMIEntryNotFound()
++	}
++	if _, err := extractEnabledBool(val); err != nil {
++		return errGNMIEntryNotFound()
++	}
++	return nil
++}
++
++func extractEnabledBool(val *gnmipb.TypedValue) (bool, error) {
++	if val == nil {
++		return false, errGNMIEntryNotFound()
++	}
++	switch v := val.GetValue().(type) {
++	case *gnmipb.TypedValue_BoolVal:
++		return v.BoolVal, nil
++	case *gnmipb.TypedValue_JsonIetfVal:
++		return parseEnabledJSON(v.JsonIetfVal)
++	case *gnmipb.TypedValue_JsonVal:
++		return parseEnabledJSON(v.JsonVal)
++	default:
++		return false, errGNMIEntryNotFound()
++	}
++}
++
++func parseEnabledJSON(raw []byte) (bool, error) {
++	if len(raw) == 0 {
++		return false, errGNMIEntryNotFound()
++	}
++	var decoded interface{}
++	if err := json.Unmarshal(raw, &decoded); err != nil {
++		return false, err
++	}
++	if b, ok := decoded.(bool); ok {
++		return b, nil
++	}
++	obj, ok := decoded.(map[string]interface{})
++	if !ok || len(obj) != 1 {
++		return false, errGNMIEntryNotFound()
++	}
++	for key, value := range obj {
++		if stripModulePrefix(key) != "enabled" {
++			return false, errGNMIEntryNotFound()
++		}
++		b, ok := value.(bool)
++		if !ok {
++			return false, errGNMIEntryNotFound()
++		}
++		return b, nil
++	}
++	return false, errGNMIEntryNotFound()
++}
++
++func rejectSelfQueryIdentity(full *gnmipb.Path, keys []string) error {
++	if len(keys) > 0 {
++		return errGNMIEntryNotFound()
++	}
++	if full == nil {
++		return nil
++	}
++	elems := pathElems(full)
++	for _, e := range elems {
++		if e == nil {
++			continue
++		}
++		for k := range e.Key {
++			if strings.EqualFold(k, "username") || strings.EqualFold(k, "user") {
++				return errGNMIEntryNotFound()
++			}
++		}
++	}
++	return nil
++}
++
++func parseGNMIScope(parserID string, full *gnmipb.Path, keys []string) (string, error) {
++	switch parserID {
++	case "system-global":
++		if len(keys) != 0 {
++			return "", errGNMIEntryNotFound()
++		}
++		return "global", nil
++	case "self-only":
++		if len(keys) != 0 {
++			return "", errGNMIEntryNotFound()
++		}
++		return "self", nil
++	case "interface-name":
++		name := ""
++		for _, elem := range pathElems(full) {
++			if len(elem.GetKey()) == 0 {
++				continue
++			}
++			if stripModulePrefix(elem.GetName()) != "interface" || len(elem.GetKey()) != 1 {
++				return "", errGNMIEntryNotFound()
++			}
++			var ok bool
++			name, ok = elem.GetKey()["name"]
++			if !ok {
++				return "", errGNMIEntryNotFound()
++			}
++		}
++		if name == "" || !ethernetNameExpr.MatchString(name) {
++			return "", errGNMIEntryNotFound()
++		}
++		return name, nil
++	default:
++		return "", errGNMIEntryNotFound()
++	}
++}
++
++func validateFieldsExact(fields, allowed []string) error {
++	if len(fields) == 0 {
++		return nil
++	}
++	allow := make(map[string]struct{}, len(allowed))
++	for _, a := range allowed {
++		allow[a] = struct{}{}
++	}
++	for _, f := range fields {
++		if _, ok := allow[f]; !ok {
++			return errGNMIEntryNotFound()
++		}
++	}
++	return nil
++}
++
++func mergeGNMIPath(prefix, path *gnmipb.Path) (*gnmipb.Path, error) {
++	full := &gnmipb.Path{}
++	if prefix != nil {
++		full.Origin = prefix.GetOrigin()
++		full.Target = prefix.GetTarget()
++		full.Elem = append(full.Elem, pathElems(prefix)...)
++	}
++	if path != nil {
++		if path.GetOrigin() != "" {
++			if full.Origin != "" && full.Origin != path.GetOrigin() {
++				return nil, errGNMIEntryNotFound()
++			}
++			full.Origin = path.GetOrigin()
++		}
++		if path.GetTarget() != "" {
++			if full.Target != "" && full.Target != path.GetTarget() {
++				return nil, errGNMIEntryNotFound()
++			}
++			full.Target = path.GetTarget()
++		}
++		full.Elem = append(full.Elem, pathElems(path)...)
++	}
++	if full.Origin != "" && full.Origin != "openconfig" && !IsNativeOrigin(full.Origin) {
++		applyOriginAsModule(full)
++	}
++	return full, nil
++}
++
++func applyOriginAsModule(p *gnmipb.Path) {
++	if p == nil || len(p.Elem) == 0 || p.Elem[0] == nil {
++		return
++	}
++	if strings.Contains(p.Elem[0].Name, ":") {
++		return
++	}
++	p.Elem[0].Name = p.Origin + ":" + p.Elem[0].Name
++}
++
++func pathElems(p *gnmipb.Path) []*gnmipb.PathElem {
++	if p == nil {
++		return nil
++	}
++	if len(p.Elem) > 0 {
++		out := make([]*gnmipb.PathElem, 0, len(p.Elem))
++		for _, e := range p.Elem {
++			if e == nil {
++				continue
++			}
++			cp := &gnmipb.PathElem{Name: e.Name}
++			if len(e.Key) > 0 {
++				cp.Key = make(map[string]string, len(e.Key))
++				for k, v := range e.Key {
++					cp.Key[k] = v
++				}
++			}
++			out = append(out, cp)
++		}
++		return out
++	}
++	if len(p.Element) == 0 {
++		return nil
++	}
++	out := make([]*gnmipb.PathElem, 0, len(p.Element))
++	for _, name := range p.Element {
++		if name == "" {
++			continue
++		}
++		out = append(out, &gnmipb.PathElem{Name: name})
++	}
++	return out
++}
++
++func gnmiPathToSelectorAndKeys(p *gnmipb.Path) (string, []string, error) {
++	if p == nil {
++		return "", nil, errGNMIEntryNotFound()
++	}
++	elems := pathElems(p)
++	if len(elems) == 0 {
++		return "", nil, errGNMIEntryNotFound()
++	}
++	var segs []string
++	var keys []string
++	for _, e := range elems {
++		if e.Name == "" {
++			return "", nil, errGNMIEntryNotFound()
++		}
++		segs = append(segs, e.Name)
++		if len(e.Key) == 0 {
++			continue
++		}
++		knames := make([]string, 0, len(e.Key))
++		for k := range e.Key {
++			knames = append(knames, k)
++		}
++		sort.Strings(knames)
++		for _, k := range knames {
++			keys = append(keys, e.Key[k])
++		}
++	}
++	return "/" + strings.Join(segs, "/"), keys, nil
++}
++
++func stripModulePrefixes(path string) string {
++	if path == "" {
++		return path
++	}
++	parts := strings.Split(path, "/")
++	for i, p := range parts {
++		parts[i] = stripModulePrefix(p)
++	}
++	return strings.Join(parts, "/")
++}
++
++func stripModulePrefix(name string) string {
++	if i := strings.Index(name, ":"); i >= 0 {
++		return name[i+1:]
++	}
++	return name
++}
++
++func computeGNMIRequestDigest(op, selector string, fields []string, val *gnmipb.TypedValue, scope string) string {
++	h := sha256.New()
++	h.Write([]byte(op))
++	h.Write([]byte{0})
++	h.Write([]byte(selector))
++	h.Write([]byte{0})
++	h.Write([]byte(scope))
++	h.Write([]byte{0})
++	for _, f := range fields {
++		h.Write([]byte(f))
++		h.Write([]byte{0})
++	}
++	if val != nil {
++		if raw := typedValueDigestBytes(val); len(raw) > 0 {
++			h.Write(raw)
++		}
++	}
++	return hex.EncodeToString(h.Sum(nil))
++}
++
++func typedValueDigestBytes(val *gnmipb.TypedValue) []byte {
++	if val == nil {
++		return nil
++	}
++	enabled, err := extractEnabledBool(val)
++	if err != nil {
++		return nil
++	}
++	if enabled {
++		return []byte("true")
++	}
++	return []byte("false")
++}
++
++// normalizeGNMIGetExecution projects bare container requests to the exact
++// catalog leaves covered by the authorization decision. Explicit leaf paths
++// are copied unchanged.
++func normalizeGNMIGetExecution(req *gnmipb.GetRequest) ([]*gnmipb.Path, error) {
++	if req == nil || len(req.GetPath()) == 0 {
++		return nil, errGNMIEntryNotFound()
++	}
++	var executionPaths []*gnmipb.Path
++	for _, path := range req.GetPath() {
++		norm, err := normalizeGNMIGetPath(req.GetPrefix(), path)
++		if err != nil {
++			return nil, err
++		}
++		if len(norm.RequestedFields) == 1 {
++			executionPaths = append(executionPaths, cloneGNMIPath(path))
++			continue
++		}
++		for _, field := range norm.RequestedFields {
++			projected := cloneGNMIPath(path)
++			if len(projected.GetElem()) > 0 {
++				projected.Elem = append(projected.Elem, &gnmipb.PathElem{Name: field})
++			} else {
++				projected.Element = append(projected.Element, field)
++			}
++			executionPaths = append(executionPaths, projected)
++		}
++	}
++	return executionPaths, nil
++}
++
++func cloneGNMIPath(path *gnmipb.Path) *gnmipb.Path {
++	if path == nil {
++		return &gnmipb.Path{}
++	}
++	cp := *path
++	cp.Element = append([]string(nil), path.GetElement()...)
++	cp.Elem = pathElems(path)
++	return &cp
++}
++
++// normalizeGNMISetExecution returns a request copy whose accepted boolean
++// values use the JsonIetfVal representation consumed by TranslClient. This is
++// called only after every item has passed authorization and Evidence checks.
++func normalizeGNMISetExecution(req *gnmipb.SetRequest) (*gnmipb.SetRequest, error) {
++	if req == nil || len(req.GetDelete()) != 0 {
++		return nil, errGNMIEntryNotFound()
++	}
++	out := *req
++	out.Replace = make([]*gnmipb.Update, 0, len(req.GetReplace()))
++	out.Update = make([]*gnmipb.Update, 0, len(req.GetUpdate()))
++
++	copyUpdates := func(in []*gnmipb.Update) ([]*gnmipb.Update, error) {
++		updates := make([]*gnmipb.Update, 0, len(in))
++		for _, update := range in {
++			if update == nil {
++				return nil, errGNMIEntryNotFound()
++			}
++			enabled, err := extractEnabledBool(update.GetVal())
++			if err != nil {
++				return nil, errGNMIEntryNotFound()
++			}
++			canonical := []byte("false")
++			if enabled {
++				canonical = []byte("true")
++			}
++			cp := *update
++			cp.Val = &gnmipb.TypedValue{Value: &gnmipb.TypedValue_JsonIetfVal{JsonIetfVal: canonical}}
++			updates = append(updates, &cp)
++		}
++		return updates, nil
++	}
++
++	var err error
++	out.Replace, err = copyUpdates(req.GetReplace())
++	if err != nil {
++		return nil, err
++	}
++	out.Update, err = copyUpdates(req.GetUpdate())
++	if err != nil {
++		return nil, err
++	}
++	return &out, nil
++}
++
++func uniqueSorted(in []string) []string {
++	if len(in) == 0 {
++		return nil
++	}
++	set := make(map[string]struct{}, len(in))
++	for _, s := range in {
++		if s == "" {
++			continue
++		}
++		set[s] = struct{}{}
++	}
++	out := make([]string, 0, len(set))
++	for s := range set {
++		out = append(out, s)
++	}
++	sort.Strings(out)
++	return out
++}
+diff --git a/gnmi_server/authz_normalize_test.go b/gnmi_server/authz_normalize_test.go
+new file mode 100644
+index 0000000..343acfa
+--- /dev/null
++++ b/gnmi_server/authz_normalize_test.go
+@@ -0,0 +1,457 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package gnmi
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
++	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++func gnmiElem(name string, keys ...string) *gnmipb.PathElem {
++	e := &gnmipb.PathElem{Name: name}
++	if len(keys) > 0 {
++		e.Key = map[string]string{}
++		for i := 0; i+1 < len(keys); i += 2 {
++			e.Key[keys[i]] = keys[i+1]
++		}
++	}
++	return e
++}
++
++func gnmiPath(elems ...*gnmipb.PathElem) *gnmipb.Path {
++	return &gnmipb.Path{Elem: elems}
++}
++
++func TestClassifyGNMIBackend(t *testing.T) {
++	cases := []struct {
++		target, origin string
++		want           deniedGNMIBackend
++	}{
++		{"", "", deniedBackendNone},
++		{"OC_YANG", "", deniedBackendNone},
++		{"OTHERS", "", deniedBackendOthers},
++		{"CONFIG_DB", "", deniedBackendDBTarget},
++		{"COUNTERS_DB", "", deniedBackendDBTarget},
++		{"APPL_DB", "", deniedBackendDBTarget},
++		{"STATE_DB", "", deniedBackendDBTarget},
++		{"CONFIG_DB/asic0", "", deniedBackendDBTarget},
++		{"", "sonic-db", deniedBackendNative},
++		{"OC_YANG", "sonic-db", deniedBackendNative},
++		{"ASIC_DB", "", deniedBackendDBTarget},
++		{"FLEX_COUNTER_DB", "", deniedBackendDBTarget},
++	}
++	for _, tc := range cases {
++		got := classifyGNMIBackend(tc.target, tc.origin)
++		if got != tc.want {
++			t.Errorf("classify(%q,%q)=%q want %q", tc.target, tc.origin, got, tc.want)
++		}
++	}
++}
++
++func TestNormalizeGNMIGet_SystemStatus(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-system:system"),
++		gnmiElem("state"),
++	)
++	norm, err := normalizeGNMIGetPath(nil, path)
++	if err != nil {
++		t.Fatalf("normalize: %v", err)
++	}
++	if !reflect.DeepEqual(norm.RequestedFields, []string{"boot-time", "cpus", "current-time", "hostname", "memory"}) {
++		t.Fatalf("default fields=%v", norm.RequestedFields)
++	}
++}
++
++func TestNormalizeGNMIGet_SystemStatusLeaf(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-system:system"),
++		gnmiElem("state"),
++		gnmiElem("hostname"),
++	)
++	norm, err := normalizeGNMIGetPath(nil, path)
++	if err != nil {
++		t.Fatalf("normalize: %v", err)
++	}
++	if !reflect.DeepEqual(norm.RequestedFields, []string{"hostname"}) {
++		t.Errorf("fields=%v", norm.RequestedFields)
++	}
++}
++
++func TestNormalizeGNMISetExecution_CanonicalAndNonMutating(t *testing.T) {
++	original := &gnmipb.SetRequest{Update: []*gnmipb.Update{{
++		Path: gnmiPath(gnmiElem("enabled")),
++		Val:  &gnmipb.TypedValue{Value: &gnmipb.TypedValue_BoolVal{BoolVal: true}},
++	}}}
++	execution, err := normalizeGNMISetExecution(original)
++	if err != nil {
++		t.Fatalf("normalize execution: %v", err)
++	}
++	if got := string(execution.GetUpdate()[0].GetVal().GetJsonIetfVal()); got != "true" {
++		t.Fatalf("execution value=%q", got)
++	}
++	if _, ok := original.GetUpdate()[0].GetVal().GetValue().(*gnmipb.TypedValue_BoolVal); !ok {
++		t.Fatal("original request was mutated")
++	}
++}
++
++func TestGNMISetDigestUsesCanonicalBoolean(t *testing.T) {
++	boolValue := &gnmipb.TypedValue{Value: &gnmipb.TypedValue_BoolVal{BoolVal: true}}
++	jsonValue := &gnmipb.TypedValue{Value: &gnmipb.TypedValue_JsonIetfVal{JsonIetfVal: []byte("true")}}
++	boolDigest := computeGNMIRequestDigest("Set", "/entry", []string{"enabled"}, boolValue, "Ethernet0")
++	jsonDigest := computeGNMIRequestDigest("Set", "/entry", []string{"enabled"}, jsonValue, "Ethernet0")
++	if boolDigest != jsonDigest {
++		t.Fatalf("canonical boolean digests differ: %s != %s", boolDigest, jsonDigest)
++	}
++}
++
++func TestNormalizeGNMIGetExecution_ProjectsBareContainer(t *testing.T) {
++	req := &gnmipb.GetRequest{Path: []*gnmipb.Path{gnmiPath(
++		gnmiElem("openconfig-system:system"), gnmiElem("state"),
++	)}}
++	paths, err := normalizeGNMIGetExecution(req)
++	if err != nil {
++		t.Fatalf("project: %v", err)
++	}
++	if len(paths) != 5 {
++		t.Fatalf("projected paths=%d", len(paths))
++	}
++	got := make([]string, 0, len(paths))
++	for _, path := range paths {
++		got = append(got, path.GetElem()[len(path.GetElem())-1].GetName())
++	}
++	want := []string{"boot-time", "cpus", "current-time", "hostname", "memory"}
++	if !reflect.DeepEqual(got, want) {
++		t.Fatalf("projected leaves=%v", got)
++	}
++	if len(req.GetPath()[0].GetElem()) != 2 {
++		t.Fatal("original Get path was mutated")
++	}
++}
++
++func TestNormalizeGNMIGet_InterfaceStatusEthernet(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-interfaces:interfaces"),
++		gnmiElem("interface", "name", "Ethernet0"),
++		gnmiElem("state"),
++	)
++	norm, err := normalizeGNMIGetPath(nil, path)
++	if err != nil {
++		t.Fatalf("normalize: %v", err)
++	}
++	if norm.EntryID != "gnmi.interface.status" {
++		t.Errorf("entry=%s", norm.EntryID)
++	}
++	if norm.Scope != "Ethernet0" {
++		t.Errorf("scope=%s", norm.Scope)
++	}
++}
++
++func TestNormalizeGNMIGet_InterfaceWithoutModulePrefix(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("interfaces"),
++		gnmiElem("interface", "name", "Ethernet12"),
++		gnmiElem("state"),
++		gnmiElem("oper-status"),
++	)
++	norm, err := normalizeGNMIGetPath(nil, path)
++	if err != nil {
++		t.Fatalf("normalize: %v", err)
++	}
++	if norm.EntryID != "gnmi.interface.status" || norm.Scope != "Ethernet12" {
++		t.Errorf("entry/scope=%s %s", norm.EntryID, norm.Scope)
++	}
++	if !reflect.DeepEqual(norm.RequestedFields, []string{"oper-status"}) {
++		t.Errorf("fields=%v", norm.RequestedFields)
++	}
++}
++
++func TestNormalizeGNMIGet_OriginAsModule(t *testing.T) {
++	prefix := &gnmipb.Path{Origin: "openconfig-system"}
++	path := gnmiPath(gnmiElem("system"), gnmiElem("state"))
++	norm, err := normalizeGNMIGetPath(prefix, path)
++	if err != nil {
++		t.Fatalf("normalize: %v", err)
++	}
++	if norm.EntryID != "gnmi.system.status" {
++		t.Errorf("entry=%s", norm.EntryID)
++	}
++}
++
++func TestNormalizeGNMIGet_DeprecatedElement(t *testing.T) {
++	path := &gnmipb.Path{Element: []string{"openconfig-system:system", "state"}}
++	norm, err := normalizeGNMIGetPath(nil, path)
++	if err != nil {
++		t.Fatalf("normalize: %v", err)
++	}
++	if norm.EntryID != "gnmi.system.status" {
++		t.Errorf("entry=%s", norm.EntryID)
++	}
++}
++
++func TestNormalizeGNMIGet_PrefixMerge(t *testing.T) {
++	prefix := gnmiPath(gnmiElem("openconfig-interfaces:interfaces"))
++	path := gnmiPath(
++		gnmiElem("interface", "name", "Ethernet4"),
++		gnmiElem("state"),
++	)
++	norm, err := normalizeGNMIGetPath(prefix, path)
++	if err != nil {
++		t.Fatalf("normalize: %v", err)
++	}
++	if norm.Scope != "Ethernet4" || norm.EntryID != "gnmi.interface.status" {
++		t.Errorf("entry/scope=%s %s", norm.EntryID, norm.Scope)
++	}
++}
++
++func TestNormalizeGNMIGet_RejectNonEthernet(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-interfaces:interfaces"),
++		gnmiElem("interface", "name", "PortChannel1"),
++		gnmiElem("state"),
++	)
++	_, err := normalizeGNMIGetPath(nil, path)
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestNormalizeGNMIGet_RejectMissingInterfaceScope(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-interfaces:interfaces"),
++		gnmiElem("interface"),
++		gnmiElem("state"),
++	)
++	_, err := normalizeGNMIGetPath(nil, path)
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestNormalizeGNMIGet_RejectWrongInterfaceKey(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-interfaces:interfaces"),
++		gnmiElem("interface", "id", "Ethernet0"),
++		gnmiElem("state"),
++		gnmiElem("oper-status"),
++	)
++	_, err := normalizeGNMIGetPath(nil, path)
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestNormalizeGNMIGet_RejectUnregisteredPath(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-system:system"),
++		gnmiElem("processes"),
++	)
++	_, err := normalizeGNMIGetPath(nil, path)
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestNormalizeGNMIGet_RejectOutOfBoundFields(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-system:system"),
++		gnmiElem("state"),
++		gnmiElem("processes"),
++	)
++	_, err := normalizeGNMIGetPath(nil, path)
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestNormalizeGNMIGet_RejectMixedFields(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-system:system"),
++		gnmiElem("state"),
++		gnmiElem("hostname"),
++		gnmiElem("processes"),
++	)
++	_, err := normalizeGNMIGetPath(nil, path)
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestNormalizeGNMIGet_SelfEffective(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("sonic-authorization:authorization"),
++		gnmiElem("state"),
++		gnmiElem("self-effective-permissions"),
++	)
++	norm, err := normalizeGNMIGetPath(nil, path)
++	if err != nil {
++		t.Fatalf("normalize: %v", err)
++	}
++	if norm.EntryID != "gnmi.authorization.self-effective" || norm.Scope != "self" {
++		t.Errorf("entry/scope=%s %s", norm.EntryID, norm.Scope)
++	}
++}
++
++func TestNormalizeGNMIGet_SelfEffectiveRejectsUsername(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("sonic-authorization:authorization"),
++		gnmiElem("state"),
++		gnmiElem("self-effective-permissions", "username", "other"),
++	)
++	_, err := normalizeGNMIGetPath(nil, path)
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestNormalizeGNMISet_AdminStateBool(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-interfaces:interfaces"),
++		gnmiElem("interface", "name", "Ethernet4"),
++		gnmiElem("config"),
++		gnmiElem("enabled"),
++	)
++	val := &gnmipb.TypedValue{Value: &gnmipb.TypedValue_BoolVal{BoolVal: true}}
++	norm, err := normalizeGNMISetUpdate(nil, path, val)
++	if err != nil {
++		t.Fatalf("normalize: %v", err)
++	}
++	if norm.EntryID != "gnmi.interface.admin-state" {
++		t.Errorf("entry=%s", norm.EntryID)
++	}
++	if norm.Scope != "Ethernet4" || norm.ProtocolOp != "Set" {
++		t.Errorf("scope/op=%s %s", norm.Scope, norm.ProtocolOp)
++	}
++	if !reflect.DeepEqual(norm.RequestedFields, []string{"enabled"}) {
++		t.Errorf("fields=%v", norm.RequestedFields)
++	}
++}
++
++func TestNormalizeGNMISet_AdminStateJSONObject(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-interfaces:interfaces"),
++		gnmiElem("interface", "name", "Ethernet0"),
++		gnmiElem("config"),
++		gnmiElem("enabled"),
++	)
++	val := &gnmipb.TypedValue{Value: &gnmipb.TypedValue_JsonIetfVal{JsonIetfVal: []byte(`{"enabled":false}`)}}
++	norm, err := normalizeGNMISetUpdate(nil, path, val)
++	if err != nil {
++		t.Fatalf("normalize: %v", err)
++	}
++	if norm.Scope != "Ethernet0" {
++		t.Errorf("scope=%s", norm.Scope)
++	}
++}
++
++func TestNormalizeGNMISet_RejectNonBoolean(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-interfaces:interfaces"),
++		gnmiElem("interface", "name", "Ethernet0"),
++		gnmiElem("config"),
++		gnmiElem("enabled"),
++	)
++	val := &gnmipb.TypedValue{Value: &gnmipb.TypedValue_JsonIetfVal{JsonIetfVal: []byte(`{"enabled":"true"}`)}}
++	_, err := normalizeGNMISetUpdate(nil, path, val)
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestNormalizeGNMISet_RejectMixedJSON(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-interfaces:interfaces"),
++		gnmiElem("interface", "name", "Ethernet0"),
++		gnmiElem("config"),
++		gnmiElem("enabled"),
++	)
++	val := &gnmipb.TypedValue{Value: &gnmipb.TypedValue_JsonIetfVal{JsonIetfVal: []byte(`{"enabled":true,"description":"nope"}`)}}
++	_, err := normalizeGNMISetUpdate(nil, path, val)
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestNormalizeGNMISet_RejectEmptyValue(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-interfaces:interfaces"),
++		gnmiElem("interface", "name", "Ethernet0"),
++		gnmiElem("config"),
++		gnmiElem("enabled"),
++	)
++	_, err := normalizeGNMISetUpdate(nil, path, nil)
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestNormalizeGNMISet_RejectUnregisteredWrite(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-interfaces:interfaces"),
++		gnmiElem("interface", "name", "Ethernet0"),
++		gnmiElem("config"),
++		gnmiElem("mtu"),
++	)
++	val := &gnmipb.TypedValue{Value: &gnmipb.TypedValue_JsonIetfVal{JsonIetfVal: []byte(`{"mtu":9100}`)}}
++	_, err := normalizeGNMISetUpdate(nil, path, val)
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestNormalizeGNMIGet_RejectSetOnlyPath(t *testing.T) {
++	path := gnmiPath(
++		gnmiElem("openconfig-interfaces:interfaces"),
++		gnmiElem("interface", "name", "Ethernet0"),
++		gnmiElem("config"),
++		gnmiElem("enabled"),
++	)
++	_, err := normalizeGNMIGetPath(nil, path)
++	assertGNMIDenied(t, err, codes.PermissionDenied)
++}
++
++func TestP0GNMIEntriesAlignWithCatalog(t *testing.T) {
++	cat := authorization.NewEntryMappingCatalog()
++	for _, e := range p0GNMIEntries {
++		if e.EntryID == "" || e.Selector == "" || e.ProtocolOp == "" {
++			t.Errorf("incomplete local entry: %+v", e)
++		}
++		if !strings.HasPrefix(e.Selector, "/") {
++			t.Errorf("selector must be absolute: %s", e.Selector)
++		}
++		em, ok := cat.GetByID(e.EntryID)
++		if !ok {
++			t.Errorf("entry %s missing from authorization catalog", e.EntryID)
++			continue
++		}
++		if em.Selector != e.Selector || em.ProtocolOp != e.ProtocolOp {
++			t.Errorf("entry %s selector/op mismatch local=%s/%s catalog=%s/%s",
++				e.EntryID, e.Selector, e.ProtocolOp, em.Selector, em.ProtocolOp)
++		}
++		if em.ScopeParserID != e.ScopeParserID {
++			t.Errorf("entry %s scope parser mismatch local=%s catalog=%s",
++				e.EntryID, e.ScopeParserID, em.ScopeParserID)
++		}
++		if !reflect.DeepEqual(uniqueSorted(em.AllowedFields), uniqueSorted(e.AllowedFields)) {
++			t.Errorf("entry %s allowed fields mismatch local=%v catalog=%v",
++				e.EntryID, e.AllowedFields, em.AllowedFields)
++		}
++	}
++}
++
++func assertGNMIDenied(t *testing.T, err error, want codes.Code) {
++	t.Helper()
++	if err == nil {
++		t.Fatal("expected deny")
++	}
++	st, ok := status.FromError(err)
++	if !ok {
++		t.Fatalf("error type %T: %v", err, err)
++	}
++	if st.Code() != want {
++		t.Fatalf("code=%v want %v msg=%q", st.Code(), want, st.Message())
++	}
++	if want == codes.PermissionDenied && st.Message() != "access denied" {
++		t.Fatalf("message=%q must be stable and non-leaking", st.Message())
++	}
++}
+diff --git a/gnmi_server/authz_subject.go b/gnmi_server/authz_subject.go
+new file mode 100644
+index 0000000..097126a
+--- /dev/null
++++ b/gnmi_server/authz_subject.go
+@@ -0,0 +1,177 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package gnmi
++
++import (
++	"crypto/rand"
++	"encoding/hex"
++	"fmt"
++	"net"
++	"os/user"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
++	"github.com/sonic-net/sonic-gnmi/common_utils"
++	"golang.org/x/net/context"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/peer"
++	"google.golang.org/grpc/status"
++)
++
++// gnmiSubjectIssuer is the fixed issuer for SubjectContext objects created
++// by the gNMI authentication adapter. Product roles are never derived here.
++const gnmiSubjectIssuer = "gnmi-local-auth"
++
++const (
++	gnmiAuthMethodPassword = "local-basic-ssh"
++	gnmiAuthMethodJWT      = "local-jwt"
++	gnmiAuthMethodCert     = "local-client-cert"
++)
++
++type gnmiSubjectContextKey struct{}
++
++// attachTrustedSubject creates a server-owned SubjectContext from
++// RequestContext.Auth.User after authenticate has returned success.
++// Auth.Roles, metadata, and headers are never treated as product roles.
++// AuthEnabled=false or an empty User fail-close here; they must not reach
++// path normalization, Provider, or any data client.
++func attachTrustedSubject(ctx context.Context) (context.Context, error) {
++	rc, ctx := common_utils.GetContext(ctx)
++	if rc == nil || !rc.Auth.AuthEnabled || strings.TrimSpace(rc.Auth.User) == "" {
++		return ctx, status.Error(codes.Unauthenticated, "authentication required")
++	}
++
++	method := rc.Auth.Method
++	if method == "" {
++		method = "local-gnmi-auth"
++	}
++
++	sc, err := newGNMISubjectContext(rc.Auth.User, rc.ID, peerAddress(ctx), method)
++	if err != nil {
++		return ctx, status.Error(codes.Unauthenticated, "authentication required")
++	}
++	return context.WithValue(ctx, gnmiSubjectContextKey{}, sc), nil
++}
++
++func subjectFromContext(ctx context.Context) *authorization.SubjectContext {
++	if ctx == nil {
++		return nil
++	}
++	sc, _ := ctx.Value(gnmiSubjectContextKey{}).(*authorization.SubjectContext)
++	return sc
++}
++
++func contextWithSubject(ctx context.Context, sc *authorization.SubjectContext) context.Context {
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	return context.WithValue(ctx, gnmiSubjectContextKey{}, sc)
++}
++
++// newGNMISubjectContext builds a P0 local SubjectContext for a successfully
++// authenticated gNMI user. Roles are intentionally omitted.
++func newGNMISubjectContext(username, correlationID, sourceAddr, authMethod string) (*authorization.SubjectContext, error) {
++	username = strings.TrimSpace(username)
++	if username == "" || strings.Contains(username, "|") {
++		return nil, fmt.Errorf("invalid username")
++	}
++	if correlationID == "" {
++		return nil, fmt.Errorf("missing correlation id")
++	}
++	if authMethod == "" {
++		return nil, fmt.Errorf("missing authentication method")
++	}
++
++	sessionID, err := newGNMISessionID()
++	if err != nil {
++		return nil, err
++	}
++
++	uid, gid, err := lookupLocalIDs(username)
++	if err != nil {
++		return nil, err
++	}
++
++	sc := &authorization.SubjectContext{
++		SubjectID:            "local|default|" + username,
++		IdentitySource:       authorization.IdentitySourceLocal,
++		Realm:                "default",
++		Username:             username,
++		LocalUID:             uid,
++		LocalGID:             gid,
++		AuthenticationMethod: authMethod,
++		SessionID:            sessionID,
++		CorrelationID:        correlationID,
++		EntryType:            authorization.EntryTypeGNMI,
++		SourceAddress:        sourceAddr,
++		PAMService:           "",
++		TTY:                  "",
++		ConsoleTrust:         authorization.ConsoleTrustNotConsole,
++		AuthenticatedAt:      time.Now().UTC(),
++		Issuer:               gnmiSubjectIssuer,
++	}
++	if err := sc.Validate(); err != nil {
++		return nil, err
++	}
++	return sc, nil
++}
++
++// lookupLocalIDs returns platform UID/GID facts. Subject construction
++// fails closed when NSS cannot provide unambiguous local facts.
++func lookupLocalIDs(username string) (int, int, error) {
++	usr, err := user.Lookup(username)
++	if err != nil {
++		return 0, 0, fmt.Errorf("lookup local user %q: %w", username, err)
++	}
++	uid, err := strconv.Atoi(usr.Uid)
++	if err != nil {
++		return 0, 0, fmt.Errorf("parse uid for local user %q: %w", username, err)
++	}
++	gid, err := strconv.Atoi(usr.Gid)
++	if err != nil {
++		return 0, 0, fmt.Errorf("parse gid for local user %q: %w", username, err)
++	}
++	return uid, gid, nil
++}
++
++func newGNMISessionID() (string, error) {
++	var b [16]byte
++	if _, err := rand.Read(b[:]); err != nil {
++		return "", err
++	}
++	return "gnmi-" + hex.EncodeToString(b[:]), nil
++}
++
++func peerAddress(ctx context.Context) string {
++	if ctx == nil {
++		return ""
++	}
++	p, ok := peer.FromContext(ctx)
++	if !ok || p == nil || p.Addr == nil {
++		return ""
++	}
++	host, _, err := net.SplitHostPort(p.Addr.String())
++	if err != nil {
++		return p.Addr.String()
++	}
++	return host
++}
+diff --git a/gnmi_server/authz_subject_test.go b/gnmi_server/authz_subject_test.go
+new file mode 100644
+index 0000000..995a18b
+--- /dev/null
++++ b/gnmi_server/authz_subject_test.go
+@@ -0,0 +1,167 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package gnmi
++
++import (
++	"os/user"
++	"strconv"
++	"testing"
++
++	"github.com/Azure/sonic-mgmt-common/translib/authorization"
++	"github.com/sonic-net/sonic-gnmi/common_utils"
++	"golang.org/x/net/context"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++func TestNewGNMISubjectContext_ValidLocal(t *testing.T) {
++	current, err := user.Current()
++	if err != nil {
++		t.Fatalf("current user: %v", err)
++	}
++	sc, err := newGNMISubjectContext(current.Username, "TELEMETRY-1", "10.0.0.1", gnmiAuthMethodPassword)
++	if err != nil {
++		t.Fatalf("create subject: %v", err)
++	}
++	if sc.SubjectID != "local|default|"+current.Username {
++		t.Errorf("subject_id=%s", sc.SubjectID)
++	}
++	wantUID, err := strconv.Atoi(current.Uid)
++	if err != nil {
++		t.Fatalf("current uid: %v", err)
++	}
++	wantGID, err := strconv.Atoi(current.Gid)
++	if err != nil {
++		t.Fatalf("current gid: %v", err)
++	}
++	if sc.LocalUID != wantUID || sc.LocalGID != wantGID {
++		t.Errorf("uid/gid=%d/%d want %d/%d", sc.LocalUID, sc.LocalGID, wantUID, wantGID)
++	}
++	if sc.IdentitySource != authorization.IdentitySourceLocal {
++		t.Errorf("identity_source=%s", sc.IdentitySource)
++	}
++	if sc.EntryType != authorization.EntryTypeGNMI {
++		t.Errorf("entry_type=%s", sc.EntryType)
++	}
++	if sc.Issuer != gnmiSubjectIssuer {
++		t.Errorf("issuer=%s", sc.Issuer)
++	}
++	if sc.ConsoleTrust != authorization.ConsoleTrustNotConsole {
++		t.Errorf("console_trust=%s", sc.ConsoleTrust)
++	}
++	if sc.AuthenticationMethod != gnmiAuthMethodPassword {
++		t.Errorf("auth method=%s", sc.AuthenticationMethod)
++	}
++	if sc.SessionID == "" || sc.CorrelationID != "TELEMETRY-1" {
++		t.Errorf("session/correlation not set: %s %s", sc.SessionID, sc.CorrelationID)
++	}
++	if err := sc.Validate(); err != nil {
++		t.Errorf("Validate: %v", err)
++	}
++}
++
++func TestNewGNMISubjectContext_RejectPipeUsername(t *testing.T) {
++	if _, err := newGNMISubjectContext("bad|user", "TELEMETRY-1", "", gnmiAuthMethodPassword); err == nil {
++		t.Fatal("expected reject for username containing '|'")
++	}
++}
++
++func TestNewGNMISubjectContext_RejectEmpty(t *testing.T) {
++	if _, err := newGNMISubjectContext("", "TELEMETRY-1", "", gnmiAuthMethodPassword); err == nil {
++		t.Fatal("expected reject for empty username")
++	}
++}
++
++func TestNewGNMISubjectContext_UnknownUserFailsClosed(t *testing.T) {
++	if _, err := newGNMISubjectContext("__sonic_missing_gnmi_user__", "TELEMETRY-1", "", gnmiAuthMethodPassword); err == nil {
++		t.Fatal("expected local identity lookup failure")
++	}
++}
++
++func TestAttachTrustedSubject_AuthDisabledFailsClosed(t *testing.T) {
++	ctx := context.Background()
++	rc, ctx := common_utils.GetContext(ctx)
++	rc.Auth.AuthEnabled = false
++	rc.Auth.User = "should-not-matter"
++	rc.Auth.Roles = []string{"admin", "sudo"}
++
++	ctx, err := attachTrustedSubject(ctx)
++	if err == nil {
++		t.Fatal("AuthEnabled=false must fail-close at subject construction")
++	}
++	st, ok := status.FromError(err)
++	if !ok || st.Code() != codes.Unauthenticated {
++		t.Fatalf("err=%v", err)
++	}
++	if subjectFromContext(ctx) != nil {
++		t.Fatal("disabled auth must not create a SubjectContext")
++	}
++}
++
++func TestAttachTrustedSubject_AuthRolesAreNotProductRoles(t *testing.T) {
++	current, err := user.Current()
++	if err != nil {
++		t.Fatalf("current user: %v", err)
++	}
++	ctx := context.Background()
++	rc, ctx := common_utils.GetContext(ctx)
++	rc.Auth.AuthEnabled = true
++	rc.Auth.User = current.Username
++	rc.Auth.Roles = []string{"admin", "gnmi_config_db_readwrite", "sudo"}
++	rc.Auth.Method = gnmiAuthMethodCert
++
++	ctx, err = attachTrustedSubject(ctx)
++	if err != nil {
++		t.Fatalf("attach: %v", err)
++	}
++	sc := subjectFromContext(ctx)
++	if sc == nil {
++		t.Fatal("expected trusted subject")
++	}
++	if sc.Username != current.Username {
++		t.Errorf("username=%s", sc.Username)
++	}
++	if err := sc.Validate(); err != nil {
++		t.Fatalf("Validate: %v", err)
++	}
++	// SubjectContext has no role field; Auth.Roles must not become issuer or subject_id.
++	if sc.Issuer != gnmiSubjectIssuer {
++		t.Errorf("issuer leaked auth role material: %s", sc.Issuer)
++	}
++	if sc.SubjectID != "local|default|"+current.Username {
++		t.Errorf("subject_id=%s", sc.SubjectID)
++	}
++}
++
++func TestAttachTrustedSubject_EnabledWithoutUserFailsClosed(t *testing.T) {
++	ctx := context.Background()
++	rc, ctx := common_utils.GetContext(ctx)
++	rc.Auth.AuthEnabled = true
++	rc.Auth.User = ""
++
++	_, err := attachTrustedSubject(ctx)
++	if err == nil {
++		t.Fatal("expected fail-close without username")
++	}
++	st, ok := status.FromError(err)
++	if !ok || st.Code() != codes.Unauthenticated {
++		t.Fatalf("err=%v", err)
++	}
++}
+diff --git a/gnmi_server/server.go b/gnmi_server/server.go
+index 02c5966..4a2db68 100644
+--- a/gnmi_server/server.go
++++ b/gnmi_server/server.go
+@@ -96,6 +96,10 @@ type Config struct {
+ 	ConfigTableName     string
+ 	Vrf                 string
+ 	EnableCrl           bool
++	// AuthzGate is the pre-backend authorization gate. When nil, NewServer
++	// installs NewDenyAllAuthorizationGate. Production must not invent
++	// CONFIG_DB, bootstrap, audit, or evidence-key sources here.
++	AuthzGate AuthorizationGate
+ }
+ 
+ var AuthLock sync.Mutex
+@@ -179,6 +183,10 @@ func NewServer(config *Config, opts []grpc.ServerOption) (*Server, error) {
+ 	s := grpc.NewServer(opts...)
+ 	reflection.Register(s)
+ 
++	if config.AuthzGate == nil {
++		config.AuthzGate = NewDenyAllAuthorizationGate()
++	}
++
+ 	srv := &Server{
+ 		s:                 s,
+ 		config:            config,
+@@ -266,6 +274,9 @@ func authenticate(config *Config, ctx context.Context, target string, writeAcces
+ 	var err error
+ 	success := false
+ 	rc, ctx := common_utils.GetContext(ctx)
++	// A RequestContext can be reused by internal callers. Never let identity
++	// facts from an earlier attempt survive into this authentication decision.
++	rc.Auth = common_utils.AuthInfo{}
+ 	if !config.UserAuth.Any() {
+ 		//No Auth enabled
+ 		rc.Auth.AuthEnabled = false
+@@ -273,22 +284,26 @@ func authenticate(config *Config, ctx context.Context, target string, writeAcces
+ 	}
+ 
+ 	rc.Auth.AuthEnabled = true
++	authMethod := ""
+ 	if config.UserAuth.Enabled("password") {
+ 		ctx, err = BasicAuthenAndAuthor(ctx)
+ 		if err == nil {
+ 			success = true
++			authMethod = gnmiAuthMethodPassword
+ 		}
+ 	}
+ 	if !success && config.UserAuth.Enabled("jwt") {
+ 		_, ctx, err = JwtAuthenAndAuthor(ctx)
+ 		if err == nil {
+ 			success = true
++			authMethod = gnmiAuthMethodJWT
+ 		}
+ 	}
+ 	if !success && config.UserAuth.Enabled("cert") {
+ 		ctx, err = ClientCertAuthenAndAuthor(ctx, config.ConfigTableName, config.EnableCrl)
+ 		if err == nil {
+ 			success = true
++			authMethod = gnmiAuthMethodCert
+ 		}
+ 		// role must be readwrite to support write access
+ 		if success && config.ConfigTableName != "" {
+@@ -331,11 +346,26 @@ func authenticate(config *Config, ctx context.Context, target string, writeAcces
+ 	if !success {
+ 		return ctx, status.Error(codes.Unauthenticated, "Unauthenticated")
+ 	}
+-	log.V(5).Infof("authenticate user %v, roles %v", rc.Auth.User, rc.Auth.Roles)
++	// Record the authentication mechanism only. Auth.Roles remain
++	// authentication-chain facts and are not product authorization roles.
++	rc.Auth.Method = authMethod
++	log.V(5).Infof("authenticate user %v", rc.Auth.User)
+ 
+ 	return ctx, nil
+ }
+ 
++// authenticateAndAttachSubject is the Get/Set identity front-door.
++// authenticate must succeed first. SubjectContext is then built only from
++// RequestContext.Auth.User. Auth.Roles are not product roles.
++// AuthEnabled=false or an empty User fail-close before path work or clients.
++func (s *Server) authenticateAndAttachSubject(ctx context.Context, writeAccess bool) (context.Context, error) {
++	ctx, err := authenticate(s.config, ctx, "gnmi", writeAccess)
++	if err != nil {
++		return ctx, err
++	}
++	return attachTrustedSubject(ctx)
++}
++
+ // Subscribe implements the gNMI Subscribe RPC.
+ func (s *Server) Subscribe(stream gnmipb.GNMI_SubscribeServer) error {
+ 	// Subscribe is outside the P0 authorization catalog. Reject it at the RPC
+@@ -394,61 +424,48 @@ func (s *Server) Get(ctx context.Context, req *gnmipb.GetRequest) (*gnmipb.GetRe
+ 		return nil, status.Error(codes.Unimplemented, err.Error())
+ 	}
+ 
+-	target := ""
+-	origin := ""
+ 	prefix := req.GetPrefix()
+-	if prefix != nil {
+-		target = prefix.GetTarget()
+-		origin = prefix.Origin
+-	}
+-
+ 	paths := req.GetPath()
+ 	extensions := req.GetExtension()
+-	encoding := req.GetEncoding()
+ 	log.V(2).Infof("GetRequest paths: %v", paths)
+ 
+-	var dc sdc.Client
+-	var err error
+-	authTarget := "gnmi"
+-	if target == "OTHERS" {
+-		dc, err = sdc.NewNonDbClient(paths, prefix)
+-		authTarget = "gnmi_other"
+-	} else if targetDbName, ok, _, _ := sdc.IsTargetDb(target); ok {
+-		dc, err = sdc.NewDbClient(paths, prefix)
+-		authTarget = "gnmi_" + targetDbName
+-	} else {
+-		if origin == "" {
+-			origin, err = ParseOrigin(paths)
+-			if err != nil {
+-				return nil, err
+-			}
+-		}
+-		if check := IsNativeOrigin(origin); check {
+-			var targetDbName string
+-			dc, err = sdc.NewMixedDbClient(paths, prefix, origin, encoding, s.config.ZmqPort, s.config.Vrf, &targetDbName)
+-			authTarget = "gnmi_" + targetDbName
+-		} else {
+-			dc, err = sdc.NewTranslClient(prefix, paths, ctx, extensions)
+-		}
++	target, origin, err := extractTargetOrigin(prefix, paths)
++	if err != nil {
++		common_utils.IncCounter(common_utils.GNMI_GET_FAIL)
++		return nil, err
+ 	}
+ 
++	// Required order: authenticate success -> SubjectContext from Auth.User
++	// -> normalize and Authorize every path -> only then NewTranslClient.
++	// OTHERS / IsTargetDb / origin=sonic-db never reach a data client.
++	ctx, err = s.authenticateAndAttachSubject(ctx, false)
+ 	if err != nil {
+ 		common_utils.IncCounter(common_utils.GNMI_GET_FAIL)
+-		return nil, status.Error(codes.NotFound, err.Error())
++		return nil, err
+ 	}
+-	defer dc.Close()
+-
+-	ctx, err = authenticate(s.config, ctx, authTarget, false)
++	if err = s.authorizeGet(ctx, req, target, origin); err != nil {
++		common_utils.IncCounter(common_utils.GNMI_GET_FAIL)
++		return nil, err
++	}
++	executionPaths, err := normalizeGNMIGetExecution(req)
+ 	if err != nil {
+ 		common_utils.IncCounter(common_utils.GNMI_GET_FAIL)
+ 		return nil, err
+ 	}
+-	notifications := make([]*gnmipb.Notification, len(paths))
++
++	dc, err := sdc.NewTranslClient(prefix, executionPaths, ctx, extensions)
++	if err != nil {
++		common_utils.IncCounter(common_utils.GNMI_GET_FAIL)
++		return nil, status.Error(codes.NotFound, err.Error())
++	}
++	defer dc.Close()
++
+ 	spbValues, err := dc.Get(nil)
+ 	if err != nil {
+ 		common_utils.IncCounter(common_utils.GNMI_GET_FAIL)
+ 		return nil, status.Error(codes.NotFound, err.Error())
+ 	}
++	notifications := make([]*gnmipb.Notification, len(spbValues))
+ 
+ 	for index, spbValue := range spbValues {
+ 		update := &gnmipb.Update{
+@@ -499,57 +516,45 @@ func (s *Server) Set(ctx context.Context, req *gnmipb.SetRequest) (*gnmipb.SetRe
+ 
+ 	/* Fetch the prefix. */
+ 	prefix := req.GetPrefix()
+-	origin := ""
+-	if prefix != nil {
+-		origin = prefix.Origin
+-	}
+ 	extensions := req.GetExtension()
+-	encoding := gnmipb.Encoding_JSON_IETF
+-
+-	var dc sdc.Client
+-	var err error
+-	paths := req.GetDelete()
+-	for _, path := range req.GetReplace() {
+-		paths = append(paths, path.GetPath())
++	paths := collectSetPaths(req)
++	target, origin, err := extractTargetOrigin(prefix, paths)
++	if err != nil {
++		common_utils.IncCounter(common_utils.GNMI_SET_FAIL)
++		return nil, err
+ 	}
+-	for _, path := range req.GetUpdate() {
+-		paths = append(paths, path.GetPath())
++
++	// Required order: authenticate success -> SubjectContext from Auth.User
++	// -> normalize and Authorize every Update/Replace -> only then NewTranslClient.
++	// Native MixedDbClient / DB targets / Delete never reach a write client.
++	ctx, err = s.authenticateAndAttachSubject(ctx, true)
++	if err != nil {
++		common_utils.IncCounter(common_utils.GNMI_SET_FAIL)
++		return nil, err
+ 	}
+-	if origin == "" {
+-		origin, err = ParseOrigin(paths)
+-		if err != nil {
+-			return nil, err
+-		}
++	if err = s.authorizeSet(ctx, req, target, origin); err != nil {
++		common_utils.IncCounter(common_utils.GNMI_SET_FAIL)
++		return nil, err
+ 	}
+-	authTarget := "gnmi"
+-	if check := IsNativeOrigin(origin); check {
+-		if s.config.EnableNativeWrite == false {
+-			common_utils.IncCounter(common_utils.GNMI_SET_FAIL)
+-			return nil, grpc.Errorf(codes.Unimplemented, "GNMI native write is disabled")
+-		}
+-		var targetDbName string
+-		dc, err = sdc.NewMixedDbClient(paths, prefix, origin, encoding, s.config.ZmqPort, s.config.Vrf, &targetDbName)
+-		authTarget = "gnmi_" + targetDbName
+-	} else {
+-		if s.config.EnableTranslibWrite == false {
+-			common_utils.IncCounter(common_utils.GNMI_SET_FAIL)
+-			return nil, grpc.Errorf(codes.Unimplemented, "Translib write is disabled")
+-		}
+-		/* Create Transl client. */
+-		dc, err = sdc.NewTranslClient(prefix, nil, ctx, extensions)
++	executionReq, err := normalizeGNMISetExecution(req)
++	if err != nil {
++		common_utils.IncCounter(common_utils.GNMI_SET_FAIL)
++		return nil, err
+ 	}
+ 
+-	if err != nil {
++	// Native write is a P0 deny regardless of EnableNativeWrite. Registered
++	// Set still requires the separately approved translib write flag.
++	if s.config.EnableTranslibWrite == false {
+ 		common_utils.IncCounter(common_utils.GNMI_SET_FAIL)
+-		return nil, status.Error(codes.NotFound, err.Error())
++		return nil, grpc.Errorf(codes.Unimplemented, "Translib write is disabled")
+ 	}
+-	defer dc.Close()
+ 
+-	ctx, err = authenticate(s.config, ctx, authTarget, true)
++	dc, err := sdc.NewTranslClient(prefix, nil, ctx, extensions)
+ 	if err != nil {
+ 		common_utils.IncCounter(common_utils.GNMI_SET_FAIL)
+-		return nil, err
++		return nil, status.Error(codes.NotFound, err.Error())
+ 	}
++	defer dc.Close()
+ 	/* DELETE */
+ 	for _, path := range req.GetDelete() {
+ 		log.V(2).Infof("Delete path: %v", path)
+@@ -586,7 +591,7 @@ func (s *Server) Set(ctx context.Context, req *gnmipb.SetRequest) (*gnmipb.SetRe
+ 		/* Add to Set response results. */
+ 		results = append(results, &res)
+ 	}
+-	err = dc.Set(req.GetDelete(), req.GetReplace(), req.GetUpdate())
++	err = dc.Set(executionReq.GetDelete(), executionReq.GetReplace(), executionReq.GetUpdate())
+ 	if err != nil {
+ 		common_utils.IncCounter(common_utils.GNMI_SET_FAIL)
+ 	} else {
+-- 
+2.47.3
+

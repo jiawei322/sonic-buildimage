@@ -1,0 +1,4496 @@
+From 7b2de0a091a2fe57d68860a15380436ff3234675 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Thu, 13 Aug 2026 13:46:51 +0800
+Subject: [PATCH] Add P0 unified authorization core
+
+---
+ translib/authorization/audit.go               |   78 ++
+ .../authorization_review_test.go              |  674 ++++++++++
+ translib/authorization/authorization_test.go  | 1171 +++++++++++++++++
+ translib/authorization/bootstrap.go           |  238 ++++
+ translib/authorization/capability.go          |  169 +++
+ translib/authorization/entry_mapping.go       |  294 +++++
+ translib/authorization/evidence.go            |  153 +++
+ translib/authorization/provider.go            |  706 ++++++++++
+ translib/authorization/roles.go               |  119 ++
+ translib/authorization/snapshot.go            |  422 ++++++
+ translib/authorization/subject.go             |  118 ++
+ translib/authorization/system_rules.go        |  124 ++
+ translib/authorization/types.go               |  115 ++
+ 13 files changed, 4381 insertions(+)
+ create mode 100644 translib/authorization/audit.go
+ create mode 100644 translib/authorization/authorization_review_test.go
+ create mode 100644 translib/authorization/authorization_test.go
+ create mode 100644 translib/authorization/bootstrap.go
+ create mode 100644 translib/authorization/capability.go
+ create mode 100644 translib/authorization/entry_mapping.go
+ create mode 100644 translib/authorization/evidence.go
+ create mode 100644 translib/authorization/provider.go
+ create mode 100644 translib/authorization/roles.go
+ create mode 100644 translib/authorization/snapshot.go
+ create mode 100644 translib/authorization/subject.go
+ create mode 100644 translib/authorization/system_rules.go
+ create mode 100644 translib/authorization/types.go
+
+diff --git a/translib/authorization/audit.go b/translib/authorization/audit.go
+new file mode 100644
+index 0000000..0220c71
+--- /dev/null
++++ b/translib/authorization/audit.go
+@@ -0,0 +1,78 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++import (
++	"fmt"
++	"time"
++)
++
++// AuditEventType represents the type of audit event.
++type AuditEventType string
++
++const (
++	AuditEventLogin          AuditEventType = "LOGIN"
++	AuditEventAuthorization  AuditEventType = "AUTHORIZATION_DECISION"
++	AuditEventExecution      AuditEventType = "EXECUTION_RESULT"
++	AuditEventPolicyChange   AuditEventType = "POLICY_CHANGE"
++	AuditEventBashSession    AuditEventType = "BASH_SESSION"
++	AuditEventRecoveryAction AuditEventType = "RECOVERY_ACTION"
++)
++
++// AuditEvent represents a structured audit record.
++type AuditEvent struct {
++	EventID          string
++	EventType        AuditEventType
++	Timestamp        time.Time
++	SubjectID        string
++	IdentitySource   string
++	EntryType        string
++	EntryID          string
++	SessionID        string
++	CorrelationID    string
++	CapabilityIDs    []string
++	ScopeDigest      string
++	PolicyVersion    string
++	EffectiveRoleIDs []string
++	MatchedRuleID    string
++	Decision         string
++	ReasonCode       string
++	ExecutionResult  string
++	ErrorClass       string
++}
++
++// AuditSink is the interface for writing audit events.
++type AuditSink interface {
++	Write(event *AuditEvent) error
++}
++
++// NopAuditSink is a no-op audit sink for testing.
++type NopAuditSink struct{}
++
++func (s *NopAuditSink) Write(event *AuditEvent) error {
++	return nil
++}
++
++// FailingAuditSink always fails, used to test fail-close behavior.
++type FailingAuditSink struct{}
++
++func (s *FailingAuditSink) Write(event *AuditEvent) error {
++	return fmt.Errorf("audit sink unavailable")
++}
+diff --git a/translib/authorization/authorization_review_test.go b/translib/authorization/authorization_review_test.go
+new file mode 100644
+index 0000000..cf2a1e3
+--- /dev/null
++++ b/translib/authorization/authorization_review_test.go
+@@ -0,0 +1,674 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++import (
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++)
++
++// --- Provider construction fail-close ---
++
++func TestNewProvider_NilConfigRejected(t *testing.T) {
++	if _, err := NewProvider(nil); err == nil {
++		t.Error("expected error for nil config")
++	}
++}
++
++func TestNewProvider_EmptySignerKeyRejected(t *testing.T) {
++	config := &ProviderConfig{
++		SignerKey:    nil,
++		AuditSink:    &NopAuditSink{},
++		Catalog:      NewCatalog(),
++		RoleCatalog:  NewRoleCatalog(),
++		EntryCatalog: NewEntryMappingCatalog(),
++		RuleCatalog:  NewSystemRuleCatalog(),
++	}
++	if _, err := NewProvider(config); err == nil {
++		t.Error("expected error for empty signer key (fail-close)")
++	}
++}
++
++// --- helpers ---
++
++func baseReadRequest(subject *SubjectContext) *AuthorizationRequest {
++	return &AuthorizationRequest{
++		Subject:         subject,
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.system.status",
++		ProtocolOp:      "read",
++		NormalizedPath:  "show-system",
++		RequestedFields: []string{"hostname"},
++		Scope:           "global",
++		RequestDigest:   "req-digest-1",
++		CorrelationID:   "corr-review-001",
++	}
++}
++
++func adminSubjects() map[string]*SubjectPolicy {
++	return map[string]*SubjectPolicy{
++		"local|default|admin": {
++			SubjectID: "local|default|admin",
++			RoleIDs:   []RoleID{RoleAdmin},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++}
++
++// rawSnapshot builds a snapshot directly, bypassing CompileSnapshot
++// validation. It exists to exercise the Provider's runtime defense in depth
++// against policy states that policy validation must reject.
++func rawSnapshot(subjects map[string]*SubjectPolicy) *PolicySnapshot {
++	ruleCatalog := NewSystemRuleCatalog()
++	entryIndex, selectorIndex := buildEntryIndexes(NewEntryMappingCatalog())
++	return &PolicySnapshot{
++		PolicyVersion:   "v-raw",
++		CatalogVersion:  "p0-v1",
++		Subjects:        subjects,
++		RoleIndex:       buildRoleIndex(NewRoleCatalog()),
++		EntryIndex:      entryIndex,
++		SelectorIndex:   selectorIndex,
++		ProtectedIndex:  buildProtectedIndex(ruleCatalog),
++		MandatoryIndex:  buildMandatoryIndex(ruleCatalog),
++		ConstraintIndex: buildConstraintIndex(ruleCatalog),
++	}
++}
++
++func writeBootstrapFile(t *testing.T) string {
++	t.Helper()
++	path := filepath.Join(t.TempDir(), "bootstrap-binding.json")
++	content := `{"subject_id":"local|default|admin","username":"admin",` +
++		`"default_roles":["builtin:admin"],"console_allowed":true,` +
++		`"ssh_cli_allowed":true,"source_version":"v1"}`
++	if err := os.WriteFile(path, []byte(content), 0400); err != nil {
++		t.Fatalf("failed to write bootstrap file: %v", err)
++	}
++	return path
++}
++
++func testProviderWithBootstrap(t *testing.T, bootstrapPath string) *Provider {
++	t.Helper()
++	config := &ProviderConfig{
++		SignerKey:     []byte("test-signing-key-32-bytes-long"),
++		AuditSink:     &NopAuditSink{},
++		Catalog:       NewCatalog(),
++		RoleCatalog:   NewRoleCatalog(),
++		EntryCatalog:  NewEntryMappingCatalog(),
++		RuleCatalog:   NewSystemRuleCatalog(),
++		BootstrapPath: bootstrapPath,
++	}
++	p, err := NewProvider(config)
++	if err != nil {
++		t.Fatalf("NewProvider failed: %v", err)
++	}
++	return p
++}
++
++// --- bootstrap fail-close ---
++
++func TestProvider_BootstrapLoadFailureFailsClosed(t *testing.T) {
++	p := testProviderWithBootstrap(t, filepath.Join(t.TempDir(), "missing.json"))
++	mustPublish(t, p, testSnapshot(t, adminSubjects()))
++
++	decision, err := p.Authorize(baseReadRequest(testSubject("admin")))
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny when bootstrap binding cannot be loaded")
++	}
++	if decision.ReasonCode != ReasonProviderUnavailable {
++		t.Errorf("expected PROVIDER_UNAVAILABLE, got %s", decision.ReasonCode)
++	}
++}
++
++// --- bootstrap lower bound cannot be shadowed ---
++
++func TestProvider_BootstrapLowerBoundNotShadowedByConfigDB(t *testing.T) {
++	p := testProviderWithBootstrap(t, writeBootstrapFile(t))
++
++	// CONFIG_DB policy tries to strip the bootstrap admin: only operator role,
++	// deny on a protected capability, and deny on both channels.
++	subjects := map[string]*SubjectPolicy{
++		"local|default|admin": {
++			SubjectID: "local|default|admin",
++			RoleIDs:   []RoleID{RoleOperator},
++			Overrides: map[CapabilityID]Effect{
++				CapabilityAuthorizationManageWrite: EffectDeny,
++				CapabilityDiagnosticsPingExecute:   EffectDeny,
++			},
++			Console: EffectDeny,
++			SSHCLI:  EffectDeny,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	consoleSubject := testSubject("admin")
++	consoleSubject.ConsoleTrust = ConsoleTrustTrustedSerial
++
++	// Protected capability deny must be stripped: bootstrap admin keeps
++	// authorization.manage.write on the Console channel.
++	manageReq := &AuthorizationRequest{
++		Subject:         consoleSubject,
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.authorization.manage",
++		ProtocolOp:      "write",
++		NormalizedPath:  "authorization-policy",
++		RequestedFields: []string{"role-ids"},
++		Scope:           "policy",
++		RequestDigest:   "req-manage-1",
++		CorrelationID:   "corr-review-002",
++	}
++	decision, err := p.Authorize(manageReq)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if !decision.Allowed {
++		t.Errorf("bootstrap lower bound must not be shadowed by CONFIG_DB deny/channel policy, got %s", decision.ReasonCode)
++	}
++
++	// Non-protected override survives the merge: ping stays denied.
++	pingReq := &AuthorizationRequest{
++		Subject:         consoleSubject,
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.diagnostics.ping",
++		ProtocolOp:      "execute",
++		NormalizedPath:  "ping",
++		RequestedFields: []string{"target"},
++		Scope:           "10.0.0.1",
++		RequestDigest:   "req-ping-1",
++		CorrelationID:   "corr-review-003",
++	}
++	decision, err = p.Authorize(pingReq)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny: non-protected user override must survive bootstrap merge")
++	}
++	if decision.ReasonCode != ReasonUserDeny {
++		t.Errorf("expected USER_DENY, got %s", decision.ReasonCode)
++	}
++}
++
++func TestMergeWithConfigDBPolicy_DropsProtectedOverrides(t *testing.T) {
++	b := &BootstrapBinding{
++		SubjectID:      "local|default|admin",
++		Username:       "admin",
++		DefaultRoles:   []RoleID{RoleAdmin},
++		ConsoleAllowed: true,
++		SSHCLIAllowed:  true,
++		SourceVersion:  "v1",
++	}
++	configDB := &SubjectPolicy{
++		SubjectID: "local|default|admin",
++		RoleIDs:   []RoleID{RoleOperator},
++		Overrides: map[CapabilityID]Effect{
++			CapabilityAuthorizationManageWrite: EffectDeny,
++			CapabilityAuditQueryRead:           EffectDeny,
++			CapabilityDiagnosticsPingExecute:   EffectDeny,
++		},
++		Console: EffectDeny,
++		SSHCLI:  EffectDeny,
++	}
++
++	merged, err := MergeWithConfigDBPolicy(b, configDB, NewSystemRuleCatalog())
++	if err != nil {
++		t.Fatalf("MergeWithConfigDBPolicy failed: %v", err)
++	}
++	if _, ok := merged.Overrides[CapabilityAuthorizationManageWrite]; ok {
++		t.Error("protected override must be dropped for bootstrap-bound subject")
++	}
++	if _, ok := merged.Overrides[CapabilityAuditQueryRead]; ok {
++		t.Error("protected override must be dropped for bootstrap-bound subject")
++	}
++	if merged.Overrides[CapabilityDiagnosticsPingExecute] != EffectDeny {
++		t.Error("non-protected override must survive merge")
++	}
++
++	if _, err := MergeWithConfigDBPolicy(nil, configDB, nil); err == nil {
++		t.Error("expected error for nil bootstrap binding")
++	}
++}
++
++// --- snapshot validation, immutability and determinism ---
++
++func TestSnapshot_RejectsBadSubjectIDFormat(t *testing.T) {
++	subjects := map[string]*SubjectPolicy{
++		"local|default|": {
++			SubjectID: "local|default|",
++			RoleIDs:   []RoleID{RoleAdmin},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	_, err := CompileSnapshot(NewCatalog(), NewRoleCatalog(), NewEntryMappingCatalog(), NewSystemRuleCatalog(), subjects)
++	if err == nil {
++		t.Error("expected compile error for malformed subject ID")
++	}
++}
++
++func TestSnapshot_RejectsInvalidChannelValue(t *testing.T) {
++	subjects := adminSubjects()
++	subjects["local|default|admin"].Console = "maybe"
++	_, err := CompileSnapshot(NewCatalog(), NewRoleCatalog(), NewEntryMappingCatalog(), NewSystemRuleCatalog(), subjects)
++	if err == nil {
++		t.Error("expected compile error for invalid channel value")
++	}
++}
++
++func TestSnapshot_DeepCopyImmutability(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := adminSubjects()
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	// Mutate the caller-owned input after compilation; the compiled snapshot
++	// must be unaffected.
++	admin := subjects["local|default|admin"]
++	admin.RoleIDs[0] = RoleOperator
++	admin.Overrides[CapabilitySystemStatusRead] = EffectDeny
++
++	decision, err := p.Authorize(baseReadRequest(testSubject("admin")))
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if !decision.Allowed {
++		t.Errorf("snapshot must be immutable after compile, got deny: %s", decision.ReasonCode)
++	}
++}
++
++func TestSnapshot_DeterministicContentDigest(t *testing.T) {
++	build := func() map[string]*SubjectPolicy {
++		return map[string]*SubjectPolicy{
++			"local|default|admin": {
++				SubjectID: "local|default|admin",
++				RoleIDs:   []RoleID{RoleAdmin, RoleNetAdmin},
++				Overrides: map[CapabilityID]Effect{
++					CapabilityDiagnosticsPingExecute: EffectDeny,
++					CapabilitySystemStatusRead:       EffectAllow,
++				},
++				Console: EffectAllow,
++				SSHCLI:  EffectAllow,
++			},
++		}
++	}
++
++	s1 := testSnapshot(t, build())
++	s2 := testSnapshot(t, build())
++	if s1.ContentDigest != s2.ContentDigest {
++		t.Errorf("identical content must produce identical digest: %s vs %s",
++			s1.ContentDigest, s2.ContentDigest)
++	}
++	// The policy version is a content digest and must be comparable across
++	// processes: identical content yields an identical version.
++	if s1.PolicyVersion != s2.PolicyVersion {
++		t.Errorf("identical content must produce identical version: %s vs %s",
++			s1.PolicyVersion, s2.PolicyVersion)
++	}
++
++	changed := build()
++	changed["local|default|admin"].Overrides[CapabilitySystemStatusRead] = EffectDeny
++	s3 := testSnapshot(t, changed)
++	if s3.ContentDigest == s1.ContentDigest {
++		t.Error("changed content must produce a different digest")
++	}
++	if s3.PolicyVersion == s1.PolicyVersion {
++		t.Error("changed content must produce a different version")
++	}
++}
++
++// --- request validation ---
++
++func TestProvider_EntryTypeMismatchDenied(t *testing.T) {
++	p, _ := testProvider(t)
++	mustPublish(t, p, testSnapshot(t, adminSubjects()))
++
++	subject := testSubject("admin")
++	subject.EntryType = EntryTypeGNMI
++	req := baseReadRequest(subject)
++	req.EntryType = EntryTypeGNMI
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny when request entry type does not match the entry mapping")
++	}
++	if decision.ReasonCode != ReasonEntryNotFound {
++		t.Errorf("expected ENTRY_NOT_FOUND, got %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_MissingCallerIDDenied(t *testing.T) {
++	p, _ := testProvider(t)
++	mustPublish(t, p, testSnapshot(t, adminSubjects()))
++
++	req := baseReadRequest(testSubject("admin"))
++	req.CallerID = ""
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny for missing caller_id")
++	}
++	if decision.ReasonCode != ReasonSubjectInvalid {
++		t.Errorf("expected SUBJECT_INVALID, got %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_MissingScopeDenied(t *testing.T) {
++	p, _ := testProvider(t)
++	mustPublish(t, p, testSnapshot(t, adminSubjects()))
++
++	req := baseReadRequest(testSubject("admin"))
++	req.Scope = ""
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny for missing scope")
++	}
++	if decision.ReasonCode != ReasonEntryNotFound {
++		t.Errorf("expected ENTRY_NOT_FOUND, got %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_MissingRequestDigestDenied(t *testing.T) {
++	p, _ := testProvider(t)
++	mustPublish(t, p, testSnapshot(t, adminSubjects()))
++
++	req := baseReadRequest(testSubject("admin"))
++	req.RequestDigest = ""
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny for missing request digest")
++	}
++	if decision.ReasonCode != ReasonEvidenceInvalid {
++		t.Errorf("expected EVIDENCE_INVALID, got %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_ChannelExplicitAllowRequired(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := adminSubjects()
++	// Channel unset (neither allow nor deny) must fail closed for Console.
++	// Policy validation rejects this state at compile time, so build the
++	// snapshot directly to exercise the runtime defense.
++	subjects["local|default|admin"].Console = ""
++	mustPublish(t, p, rawSnapshot(subjects))
++
++	subject := testSubject("admin")
++	subject.ConsoleTrust = ConsoleTrustTrustedSerial
++
++	decision, err := p.Authorize(baseReadRequest(subject))
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny when console channel is not explicitly allowed")
++	}
++	if decision.ReasonCode != ReasonChannelDenied {
++		t.Errorf("expected CHANNEL_DENIED, got %s", decision.ReasonCode)
++	}
++}
++
++// --- audit matched rule IDs ---
++
++func TestAuditEvent_MatchedRuleID(t *testing.T) {
++	p, sink := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|op": {
++			SubjectID: "local|default|op",
++			RoleIDs:   []RoleID{RoleOperator},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	lastEvent := func() *AuditEvent {
++		t.Helper()
++		if len(sink.events) == 0 {
++			t.Fatal("expected at least one audit event")
++		}
++		return sink.events[len(sink.events)-1]
++	}
++
++	// Protected capability without qualification hits the protected rule.
++	shellReq := &AuthorizationRequest{
++		Subject:         testSubject("op"),
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.diagnostics.os-shell",
++		ProtocolOp:      "execute",
++		NormalizedPath:  "bash",
++		RequestedFields: []string{},
++		Scope:           "local",
++		RequestDigest:   "req-shell-1",
++		CorrelationID:   "corr-review-004",
++	}
++	decision, err := p.Authorize(shellReq)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed || decision.ReasonCode != ReasonProtectedCapabilityDenied {
++		t.Fatalf("expected PROTECTED_CAPABILITY_DENIED, got %+v", decision)
++	}
++	if ev := lastEvent(); ev.MatchedRuleID != "protected.local-admin-bash" {
++		t.Errorf("expected matched rule protected.local-admin-bash, got %q", ev.MatchedRuleID)
++	}
++
++	// Mandatory grant hits the mandatory rule on an allow decision.
++	selfReq := &AuthorizationRequest{
++		Subject:         testSubject("op"),
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.authorization.self-effective",
++		ProtocolOp:      "read",
++		NormalizedPath:  "show-authorization-effective",
++		RequestedFields: []string{"capability"},
++		Scope:           "self",
++		RequestDigest:   "req-self-1",
++		CorrelationID:   "corr-review-005",
++	}
++	decision, err = p.Authorize(selfReq)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if !decision.Allowed {
++		t.Fatalf("expected allow for mandatory self-effective, got %s", decision.ReasonCode)
++	}
++	if ev := lastEvent(); ev.MatchedRuleID != "mandatory.self-effective" {
++		t.Errorf("expected matched rule mandatory.self-effective, got %q", ev.MatchedRuleID)
++	}
++
++	// Unknown entry hits the unknown-entry constraint.
++	unknownReq := baseReadRequest(testSubject("op"))
++	unknownReq.EntryID = "klish.nonexistent"
++	unknownReq.NormalizedPath = ""
++	decision, err = p.Authorize(unknownReq)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed || decision.ReasonCode != ReasonEntryNotFound {
++		t.Fatalf("expected ENTRY_NOT_FOUND, got %+v", decision)
++	}
++	if ev := lastEvent(); ev.MatchedRuleID != "constraint.unknown-entry" {
++		t.Errorf("expected matched rule constraint.unknown-entry, got %q", ev.MatchedRuleID)
++	}
++}
++
++// --- effective permission source types ---
++
++func TestProvider_ComputeEffectivePermissions_SourceTypes(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|op": {
++			SubjectID: "local|default|op",
++			RoleIDs:   []RoleID{RoleOperator},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	perms, err := p.ComputeEffectivePermissions("local|default|op")
++	if err != nil {
++		t.Fatalf("ComputeEffectivePermissions failed: %v", err)
++	}
++
++	byCap := make(map[string]EffectivePermission, len(perms))
++	for _, perm := range perms {
++		byCap[perm.CapabilityID] = perm
++	}
++
++	check := func(capID CapabilityID, effect, source string) {
++		t.Helper()
++		perm, ok := byCap[string(capID)]
++		if !ok {
++			t.Errorf("missing permission entry for %s", capID)
++			return
++		}
++		if perm.Effect != effect || perm.SourceType != source {
++			t.Errorf("%s: expected %s/%s, got %s/%s", capID, effect, source, perm.Effect, perm.SourceType)
++		}
++	}
++
++	check(CapabilityAuthorizationSelfEffective, "allow", "system-mandatory")
++	check(CapabilitySystemStatusRead, "allow", "role")
++	check(CapabilityDiagnosticsPingExecute, "deny", "default")
++	// Protected capability without role qualification: user allow never
++	// applies; reported as a system constraint denial.
++	check(CapabilityAuditQueryRead, "deny", "system-constraint")
++	check(CapabilityDiagnosticsOSShellExecute, "deny", "system-constraint")
++}
++
++// --- evidence binding to active policy version ---
++
++func TestVerifyEvidence_ActiveVersionEnforced(t *testing.T) {
++	p, _ := testProvider(t)
++	mustPublish(t, p, testSnapshot(t, adminSubjects()))
++
++	req := baseReadRequest(testSubject("admin"))
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if !decision.Allowed || decision.Evidence == nil {
++		t.Fatalf("expected allow with evidence, got %+v", decision)
++	}
++
++	scopeDigest := digestString(req.Scope)
++	if err := p.VerifyEvidence(decision.Evidence, req.Subject.SubjectID, req.CallerID,
++		"klish.system.status", scopeDigest, req.RequestDigest, decision.PolicyVersion); err != nil {
++		t.Errorf("expected valid evidence, got: %v", err)
++	}
++
++	// Activate a snapshot with different content; the old evidence must be
++	// rejected even though the caller still presents the issuing version.
++	changed := adminSubjects()
++	changed["local|default|admin"].Overrides[CapabilityDiagnosticsPingExecute] = EffectDeny
++	mustPublish(t, p, testSnapshot(t, changed))
++
++	if err := p.VerifyEvidence(decision.Evidence, req.Subject.SubjectID, req.CallerID,
++		"klish.system.status", scopeDigest, req.RequestDigest, decision.PolicyVersion); err == nil {
++		t.Error("expected stale policy version evidence to be rejected")
++	}
++}
++
++// --- concurrency ---
++
++func TestProvider_ConcurrentAuthorizeUniqueEvidenceIDs(t *testing.T) {
++	config := &ProviderConfig{
++		SignerKey:    []byte("test-signing-key-32-bytes-long"),
++		AuditSink:    &NopAuditSink{},
++		Catalog:      NewCatalog(),
++		RoleCatalog:  NewRoleCatalog(),
++		EntryCatalog: NewEntryMappingCatalog(),
++		RuleCatalog:  NewSystemRuleCatalog(),
++	}
++	p, err := NewProvider(config)
++	if err != nil {
++		t.Fatalf("NewProvider failed: %v", err)
++	}
++	mustPublish(t, p, testSnapshot(t, adminSubjects()))
++
++	const workers = 32
++	ids := make(map[string]int)
++	var mu sync.Mutex
++	var wg sync.WaitGroup
++	for i := 0; i < workers; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for j := 0; j < 20; j++ {
++				decision, err := p.Authorize(baseReadRequest(testSubject("admin")))
++				if err != nil {
++					t.Errorf("Authorize returned error: %v", err)
++					return
++				}
++				if !decision.Allowed || decision.Evidence == nil {
++					t.Errorf("expected allow with evidence, got %+v", decision)
++					return
++				}
++				mu.Lock()
++				ids[decision.Evidence.EvidenceID]++
++				mu.Unlock()
++			}
++		}()
++	}
++	wg.Wait()
++
++	for id, n := range ids {
++		if n > 1 {
++			t.Errorf("duplicate evidence ID %s (%d times)", id, n)
++		}
++	}
++	if len(ids) != workers*20 {
++		t.Errorf("expected %d unique evidence IDs, got %d", workers*20, len(ids))
++	}
++}
++
++// --- last console admin guard ---
++
++func TestValidateLastConsoleAdmin_NilBootstrap(t *testing.T) {
++	if err := ValidateLastConsoleAdmin(adminSubjects(), nil); err == nil {
++		t.Error("expected error for nil bootstrap binding")
++	}
++}
+diff --git a/translib/authorization/authorization_test.go b/translib/authorization/authorization_test.go
+new file mode 100644
+index 0000000..9f9d5f5
+--- /dev/null
++++ b/translib/authorization/authorization_test.go
+@@ -0,0 +1,1171 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++import (
++	"sync"
++	"testing"
++	"time"
++)
++
++// testProvider creates a Provider with standard P0 catalogs and a recording audit sink.
++func testProvider(t *testing.T) (*Provider, *recordingAuditSink) {
++	t.Helper()
++	sink := &recordingAuditSink{}
++	config := &ProviderConfig{
++		SignerKey:    []byte("test-signing-key-32-bytes-long"),
++		AuditSink:    sink,
++		Catalog:      NewCatalog(),
++		RoleCatalog:  NewRoleCatalog(),
++		EntryCatalog: NewEntryMappingCatalog(),
++		RuleCatalog:  NewSystemRuleCatalog(),
++	}
++	p, err := NewProvider(config)
++	if err != nil {
++		t.Fatalf("NewProvider failed: %v", err)
++	}
++	return p, sink
++}
++
++// testSubject creates a valid SubjectContext for testing.
++func testSubject(username string) *SubjectContext {
++	return &SubjectContext{
++		SubjectID:            "local|default|" + username,
++		IdentitySource:       IdentitySourceLocal,
++		Realm:                "default",
++		Username:             username,
++		LocalUID:             1000,
++		LocalGID:             1000,
++		AuthenticationMethod: "password",
++		SessionID:            "sess-test-001",
++		CorrelationID:        "corr-test-001",
++		EntryType:            EntryTypeKlish,
++		SourceAddress:        "127.0.0.1",
++		PAMService:           "sshd",
++		TTY:                  "/dev/pts/0",
++		ConsoleTrust:         ConsoleTrustNotConsole,
++		AuthenticatedAt:      time.Now(),
++		Issuer:               "test-login-launcher",
++	}
++}
++
++// testSnapshot creates a snapshot with the given subjects.
++func testSnapshot(t *testing.T, subjects map[string]*SubjectPolicy) *PolicySnapshot {
++	t.Helper()
++	catalog := NewCatalog()
++	roleCatalog := NewRoleCatalog()
++	entryCatalog := NewEntryMappingCatalog()
++	ruleCatalog := NewSystemRuleCatalog()
++
++	snapshot, err := CompileSnapshot(catalog, roleCatalog, entryCatalog, ruleCatalog, subjects)
++	if err != nil {
++		t.Fatalf("CompileSnapshot failed: %v", err)
++	}
++	return snapshot
++}
++
++func mustPublish(t *testing.T, p *Provider, snapshot *PolicySnapshot) {
++	t.Helper()
++	if err := p.PublishSnapshot(snapshot); err != nil {
++		t.Fatalf("PublishSnapshot failed: %v", err)
++	}
++}
++
++// --- SubjectContext tests ---
++
++func TestSubjectContextValidate_Valid(t *testing.T) {
++	sc := testSubject("admin")
++	if err := sc.Validate(); err != nil {
++		t.Errorf("expected valid, got error: %v", err)
++	}
++}
++
++func TestSubjectContextValidate_Nil(t *testing.T) {
++	var sc *SubjectContext
++	if err := sc.Validate(); err == nil {
++		t.Error("expected error for nil subject")
++	}
++}
++
++func TestSubjectContextValidate_BadFormat(t *testing.T) {
++	sc := testSubject("admin")
++	sc.SubjectID = "bad-format"
++	if err := sc.Validate(); err == nil {
++		t.Error("expected error for bad subject ID format")
++	}
++}
++
++func TestSubjectContextValidate_EmptyUsername(t *testing.T) {
++	sc := testSubject("admin")
++	sc.SubjectID = "local|default|"
++	if err := sc.Validate(); err == nil {
++		t.Error("expected error for empty username")
++	}
++}
++
++func TestSubjectContextValidate_BadIdentitySource(t *testing.T) {
++	sc := testSubject("admin")
++	sc.IdentitySource = "ldap"
++	if err := sc.Validate(); err == nil {
++		t.Error("expected error for non-local identity source")
++	}
++}
++
++func TestSubjectContextValidate_BadConsoleTrust(t *testing.T) {
++	sc := testSubject("admin")
++	sc.ConsoleTrust = "self-reported"
++	if err := sc.Validate(); err == nil {
++		t.Error("expected error for invalid console trust")
++	}
++}
++
++// --- Catalog tests ---
++
++func TestCatalog_Has9Capabilities(t *testing.T) {
++	c := NewCatalog()
++	if len(c.Capabilities) != 9 {
++		t.Errorf("expected 9 capabilities, got %d", len(c.Capabilities))
++	}
++}
++
++func TestCatalog_ProtectedCapabilities(t *testing.T) {
++	c := NewCatalog()
++	protected := []CapabilityID{
++		CapabilityAuthorizationManageWrite,
++		CapabilityManagementAccessChannelWrite,
++		CapabilityAuditQueryRead,
++		CapabilityDiagnosticsOSShellExecute,
++	}
++	for _, id := range protected {
++		if !c.IsProtected(id) {
++			t.Errorf("expected %s to be protected", id)
++		}
++	}
++	nonProtected := []CapabilityID{
++		CapabilitySystemStatusRead,
++		CapabilityInterfaceStatusRead,
++		CapabilityInterfaceAdminStateWrite,
++		CapabilityDiagnosticsPingExecute,
++	}
++	for _, id := range nonProtected {
++		if c.IsProtected(id) {
++			t.Errorf("expected %s to not be protected", id)
++		}
++	}
++}
++
++// --- Role tests ---
++
++func TestRoleCatalog_Has4Roles(t *testing.T) {
++	rc := NewRoleCatalog()
++	if len(rc.Roles) != 4 {
++		t.Errorf("expected 4 roles, got %d", len(rc.Roles))
++	}
++}
++
++func TestRoleCatalog_AdminHasAllNonMandatoryCaps(t *testing.T) {
++	rc := NewRoleCatalog()
++	admin, ok := rc.GetRole(RoleAdmin)
++	if !ok {
++		t.Fatal("admin role not found")
++	}
++	expected := []CapabilityID{
++		CapabilitySystemStatusRead,
++		CapabilityInterfaceStatusRead,
++		CapabilityInterfaceAdminStateWrite,
++		CapabilityDiagnosticsPingExecute,
++		CapabilityAuthorizationManageWrite,
++		CapabilityManagementAccessChannelWrite,
++		CapabilityAuditQueryRead,
++		CapabilityDiagnosticsOSShellExecute,
++	}
++	for _, capID := range expected {
++		if !admin.AllowedCaps[capID] {
++			t.Errorf("admin should have %s", capID)
++		}
++	}
++}
++
++func TestRoleCatalog_OperatorReadOnly(t *testing.T) {
++	rc := NewRoleCatalog()
++	op, ok := rc.GetRole(RoleOperator)
++	if !ok {
++		t.Fatal("operator role not found")
++	}
++	if len(op.AllowedCaps) != 2 {
++		t.Errorf("operator should have exactly 2 caps, got %d", len(op.AllowedCaps))
++	}
++	if !op.AllowedCaps[CapabilitySystemStatusRead] || !op.AllowedCaps[CapabilityInterfaceStatusRead] {
++		t.Error("operator should have system.status.read and interface.status.read")
++	}
++}
++
++// --- Provider authorization tests ---
++
++func TestProvider_AdminAllowedSystemStatusRead(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|admin": {
++			SubjectID: "local|default|admin",
++			RoleIDs:   []RoleID{RoleAdmin},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	req := &AuthorizationRequest{
++		Subject:         testSubject("admin"),
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.system.status",
++		ProtocolOp:      "read",
++		NormalizedPath:  "show-system",
++		RequestedFields: []string{"hostname", "cpu"},
++		Scope:           "global",
++		RequestDigest:   "abc123",
++		CorrelationID:   "corr-001",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if !decision.Allowed {
++		t.Errorf("expected allow, got deny: %s", decision.ReasonCode)
++	}
++	if decision.Evidence == nil {
++		t.Error("expected evidence on allow decision")
++	}
++}
++
++func TestProvider_OperatorDeniedInterfaceWrite(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|viewer": {
++			SubjectID: "local|default|viewer",
++			RoleIDs:   []RoleID{RoleOperator},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	req := &AuthorizationRequest{
++		Subject:         testSubject("viewer"),
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.interface.shutdown",
++		ProtocolOp:      "write",
++		NormalizedPath:  "shutdown",
++		RequestedFields: []string{"config/enabled"},
++		Scope:           "Ethernet0",
++		RequestDigest:   "def456",
++		CorrelationID:   "corr-002",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny for operator on interface write")
++	}
++	if decision.ReasonCode != ReasonDefaultDeny {
++		t.Errorf("expected DEFAULT_DENY, got %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_UserDenyOverridesRoleAllow(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|netadmin1": {
++			SubjectID: "local|default|netadmin1",
++			RoleIDs:   []RoleID{RoleNetAdmin},
++			Overrides: map[CapabilityID]Effect{
++				CapabilityInterfaceAdminStateWrite: EffectDeny,
++			},
++			Console: EffectAllow,
++			SSHCLI:  EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	req := &AuthorizationRequest{
++		Subject:         testSubject("netadmin1"),
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.interface.shutdown",
++		ProtocolOp:      "write",
++		NormalizedPath:  "shutdown",
++		RequestedFields: []string{"config/enabled"},
++		Scope:           "Ethernet0",
++		RequestDigest:   "ghi789",
++		CorrelationID:   "corr-003",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny when user overrides with deny")
++	}
++	if decision.ReasonCode != ReasonUserDeny {
++		t.Errorf("expected USER_DENY, got %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_UserAllowGrantsNonProtected(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|op1": {
++			SubjectID: "local|default|op1",
++			RoleIDs:   []RoleID{RoleOperator},
++			Overrides: map[CapabilityID]Effect{
++				CapabilityDiagnosticsPingExecute: EffectAllow,
++			},
++			Console: EffectAllow,
++			SSHCLI:  EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	req := &AuthorizationRequest{
++		Subject:         testSubject("op1"),
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.diagnostics.ping",
++		ProtocolOp:      "execute",
++		NormalizedPath:  "ping",
++		RequestedFields: []string{"target", "count"},
++		Scope:           "10.0.0.1",
++		RequestDigest:   "jkl012",
++		CorrelationID:   "corr-004",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if !decision.Allowed {
++		t.Errorf("expected allow via user override, got deny: %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_UserAllowCannotGrantProtected(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|op2": {
++			SubjectID: "local|default|op2",
++			RoleIDs:   []RoleID{RoleOperator},
++			Overrides: map[CapabilityID]Effect{
++				CapabilityDiagnosticsOSShellExecute: EffectAllow,
++			},
++			Console: EffectAllow,
++			SSHCLI:  EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	req := &AuthorizationRequest{
++		Subject:         testSubject("op2"),
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.diagnostics.os-shell",
++		ProtocolOp:      "execute",
++		NormalizedPath:  "bash",
++		RequestedFields: []string{},
++		Scope:           "local",
++		RequestDigest:   "mno345",
++		CorrelationID:   "corr-005",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny: user allow cannot grant protected capability")
++	}
++	if decision.ReasonCode != ReasonProtectedCapabilityDenied {
++		t.Errorf("expected PROTECTED_CAPABILITY_DENIED, got %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_NoSnapshotDenies(t *testing.T) {
++	p, _ := testProvider(t)
++
++	req := &AuthorizationRequest{
++		Subject:       testSubject("admin"),
++		CallerID:      "klish-ipc",
++		EntryType:     EntryTypeKlish,
++		EntryID:       "klish.system.status",
++		CorrelationID: "corr-006",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny when no snapshot")
++	}
++	if decision.ReasonCode != ReasonProviderUnavailable {
++		t.Errorf("expected PROVIDER_UNAVAILABLE, got %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_UnknownEntryDenied(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|admin": {
++			SubjectID: "local|default|admin",
++			RoleIDs:   []RoleID{RoleAdmin},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	req := &AuthorizationRequest{
++		Subject:       testSubject("admin"),
++		CallerID:      "klish-ipc",
++		EntryType:     EntryTypeKlish,
++		EntryID:       "klish.nonexistent.command",
++		CorrelationID: "corr-007",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny for unknown entry")
++	}
++	if decision.ReasonCode != ReasonEntryNotFound {
++		t.Errorf("expected ENTRY_NOT_FOUND, got %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_SubjectPolicyNotFound(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|admin": {
++			SubjectID: "local|default|admin",
++			RoleIDs:   []RoleID{RoleAdmin},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	req := &AuthorizationRequest{
++		Subject:       testSubject("unknown-user"),
++		CallerID:      "klish-ipc",
++		EntryType:     EntryTypeKlish,
++		EntryID:       "klish.system.status",
++		Scope:         "global",
++		RequestDigest: "req-008",
++		CorrelationID: "corr-008",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny for unknown subject")
++	}
++	if decision.ReasonCode != ReasonSubjectPolicyNotFound {
++		t.Errorf("expected SUBJECT_POLICY_NOT_FOUND, got %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_EmptyRolesDenied(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|noroles": {
++			SubjectID: "local|default|noroles",
++			RoleIDs:   []RoleID{},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++
++	// Policy validation must reject a zero-role subject: it cannot be
++	// activated, and user allow alone cannot establish one.
++	if _, err := CompileSnapshot(
++		NewCatalog(), NewRoleCatalog(), NewEntryMappingCatalog(), NewSystemRuleCatalog(),
++		subjects,
++	); err == nil {
++		t.Fatal("expected compile error for empty role set")
++	}
++
++	// Runtime defense in depth: even with a hand-built snapshot bypassing
++	// validation, an empty role set is denied.
++	mustPublish(t, p, rawSnapshot(subjects))
++
++	req := &AuthorizationRequest{
++		Subject:       testSubject("noroles"),
++		CallerID:      "klish-ipc",
++		EntryType:     EntryTypeKlish,
++		EntryID:       "klish.system.status",
++		Scope:         "global",
++		RequestDigest: "req-009",
++		CorrelationID: "corr-009",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny for empty roles")
++	}
++	if decision.ReasonCode != ReasonNoEffectiveRole {
++		t.Errorf("expected NO_EFFECTIVE_ROLE, got %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_MultiRoleUnion(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|multi": {
++			SubjectID: "local|default|multi",
++			RoleIDs:   []RoleID{RoleOperator, RoleNetAdmin},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	req := &AuthorizationRequest{
++		Subject:         testSubject("multi"),
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.interface.shutdown",
++		ProtocolOp:      "write",
++		NormalizedPath:  "shutdown",
++		RequestedFields: []string{"config/enabled"},
++		Scope:           "Ethernet0",
++		RequestDigest:   "pqr678",
++		CorrelationID:   "corr-010",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if !decision.Allowed {
++		t.Errorf("expected allow via multi-role union (netadmin has write), got deny: %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_FieldNotAllowed(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|admin": {
++			SubjectID: "local|default|admin",
++			RoleIDs:   []RoleID{RoleAdmin},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	req := &AuthorizationRequest{
++		Subject:         testSubject("admin"),
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.system.status",
++		ProtocolOp:      "read",
++		NormalizedPath:  "show-system",
++		RequestedFields: []string{"hostname", "processes"},
++		Scope:           "global",
++		RequestDigest:   "stu901",
++		CorrelationID:   "corr-011",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny for undeclared field 'processes'")
++	}
++	if decision.ReasonCode != ReasonEntryNotFound {
++		t.Errorf("expected ENTRY_NOT_FOUND, got %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_OSBashRequiresLocalIdentity(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|admin": {
++			SubjectID: "local|default|admin",
++			RoleIDs:   []RoleID{RoleAdmin},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	subject := testSubject("admin")
++	subject.IdentitySource = "remote"
++
++	req := &AuthorizationRequest{
++		Subject:         subject,
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.diagnostics.os-shell",
++		ProtocolOp:      "execute",
++		NormalizedPath:  "bash",
++		RequestedFields: []string{},
++		Scope:           "local",
++		RequestDigest:   "vwx234",
++		CorrelationID:   "corr-012",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny for non-local identity on os-shell")
++	}
++}
++
++func TestProvider_ChannelDenied(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|admin": {
++			SubjectID: "local|default|admin",
++			RoleIDs:   []RoleID{RoleAdmin},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectDeny,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	subject := testSubject("admin")
++	subject.ConsoleTrust = ConsoleTrustTrustedSerial
++
++	req := &AuthorizationRequest{
++		Subject:         subject,
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.system.status",
++		ProtocolOp:      "read",
++		NormalizedPath:  "show-system",
++		RequestedFields: []string{"hostname"},
++		Scope:           "global",
++		RequestDigest:   "yza567",
++		CorrelationID:   "corr-013",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny when console channel is denied")
++	}
++	if decision.ReasonCode != ReasonChannelDenied {
++		t.Errorf("expected CHANNEL_DENIED, got %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_MandatorySelfEffective(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|op3": {
++			SubjectID: "local|default|op3",
++			RoleIDs:   []RoleID{RoleOperator},
++			Overrides: map[CapabilityID]Effect{
++				CapabilityAuthorizationSelfEffective: EffectDeny,
++			},
++			Console: EffectAllow,
++			SSHCLI:  EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	req := &AuthorizationRequest{
++		Subject:         testSubject("op3"),
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.authorization.self-effective",
++		ProtocolOp:      "read",
++		NormalizedPath:  "show-authorization-effective",
++		RequestedFields: []string{"capability", "effect"},
++		Scope:           "self",
++		RequestDigest:   "bcd890",
++		CorrelationID:   "corr-014",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if !decision.Allowed {
++		t.Errorf("expected allow for mandatory self-effective permission, got deny: %s", decision.ReasonCode)
++	}
++}
++
++func TestProvider_FailCloseOnAuditFailure(t *testing.T) {
++	config := &ProviderConfig{
++		SignerKey:    []byte("test-signing-key-32-bytes-long"),
++		AuditSink:    &FailingAuditSink{},
++		Catalog:      NewCatalog(),
++		RoleCatalog:  NewRoleCatalog(),
++		EntryCatalog: NewEntryMappingCatalog(),
++		RuleCatalog:  NewSystemRuleCatalog(),
++	}
++	p, err := NewProvider(config)
++	if err != nil {
++		t.Fatalf("NewProvider failed: %v", err)
++	}
++
++	subjects := map[string]*SubjectPolicy{
++		"local|default|admin": {
++			SubjectID: "local|default|admin",
++			RoleIDs:   []RoleID{RoleAdmin},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	catalog := NewCatalog()
++	snapshot, _ := CompileSnapshot(catalog, NewRoleCatalog(), NewEntryMappingCatalog(), NewSystemRuleCatalog(), subjects)
++	mustPublish(t, p, snapshot)
++
++	req := &AuthorizationRequest{
++		Subject:         testSubject("admin"),
++		CallerID:        "klish-ipc",
++		EntryType:       EntryTypeKlish,
++		EntryID:         "klish.system.status",
++		ProtocolOp:      "read",
++		NormalizedPath:  "show-system",
++		RequestedFields: []string{"hostname"},
++		Scope:           "global",
++		RequestDigest:   "efg123",
++		CorrelationID:   "corr-015",
++	}
++
++	decision, err := p.Authorize(req)
++	if err != nil {
++		t.Fatalf("Authorize returned error: %v", err)
++	}
++	if decision.Allowed {
++		t.Error("expected deny when audit sink fails (fail-close)")
++	}
++}
++
++// --- Evidence tests ---
++
++func TestEvidence_SignAndVerify(t *testing.T) {
++	signer := NewEvidenceSigner([]byte("test-key-for-evidence-32bytes"))
++	e := &Evidence{
++		EvidenceID:    "ev-001",
++		SubjectID:     "local|default|admin",
++		CallerID:      "klish-ipc",
++		EntryID:       "klish.system.status",
++		CapabilityIDs: []string{"system.status.read"},
++		ScopeDigest:   "abc",
++		RequestDigest: "def",
++		PolicyVersion: "v1",
++		IssuedAt:      time.Now(),
++		ExpiresAt:     time.Now().Add(30 * time.Second),
++		CorrelationID: "corr-001",
++	}
++
++	signer.Sign(e)
++	if e.IntegrityTag == "" {
++		t.Fatal("expected integrity tag after signing")
++	}
++
++	if err := signer.Verify(e); err != nil {
++		t.Errorf("Verify failed: %v", err)
++	}
++}
++
++func TestEvidence_TamperedTagRejected(t *testing.T) {
++	signer := NewEvidenceSigner([]byte("test-key-for-evidence-32bytes"))
++	e := &Evidence{
++		EvidenceID:    "ev-002",
++		SubjectID:     "local|default|admin",
++		CallerID:      "klish-ipc",
++		EntryID:       "klish.system.status",
++		PolicyVersion: "v1",
++		IssuedAt:      time.Now(),
++		ExpiresAt:     time.Now().Add(30 * time.Second),
++		CorrelationID: "corr-002",
++	}
++
++	signer.Sign(e)
++	e.IntegrityTag = "tampered"
++
++	if err := signer.Verify(e); err == nil {
++		t.Error("expected error for tampered evidence")
++	}
++}
++
++func TestEvidence_ExpiredRejected(t *testing.T) {
++	signer := NewEvidenceSigner([]byte("test-key-for-evidence-32bytes"))
++	e := &Evidence{
++		EvidenceID:    "ev-003",
++		SubjectID:     "local|default|admin",
++		PolicyVersion: "v1",
++		IssuedAt:      time.Now().Add(-60 * time.Second),
++		ExpiresAt:     time.Now().Add(-30 * time.Second),
++		CorrelationID: "corr-003",
++	}
++
++	signer.Sign(e)
++
++	if err := signer.Verify(e); err == nil {
++		t.Error("expected error for expired evidence")
++	}
++}
++
++// --- Snapshot validation tests ---
++
++func TestSnapshot_RejectsProtectedAllow(t *testing.T) {
++	subjects := map[string]*SubjectPolicy{
++		"local|default|op4": {
++			SubjectID: "local|default|op4",
++			RoleIDs:   []RoleID{RoleOperator},
++			Overrides: map[CapabilityID]Effect{
++				CapabilityAuthorizationManageWrite: EffectAllow,
++			},
++			Console: EffectAllow,
++			SSHCLI:  EffectAllow,
++		},
++	}
++
++	_, err := CompileSnapshot(NewCatalog(), NewRoleCatalog(), NewEntryMappingCatalog(), NewSystemRuleCatalog(), subjects)
++	if err == nil {
++		t.Error("expected compile error for user allow on protected capability")
++	}
++}
++
++func TestSnapshot_RejectsUnknownRole(t *testing.T) {
++	subjects := map[string]*SubjectPolicy{
++		"local|default|user1": {
++			SubjectID: "local|default|user1",
++			RoleIDs:   []RoleID{"custom:role"},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++
++	_, err := CompileSnapshot(NewCatalog(), NewRoleCatalog(), NewEntryMappingCatalog(), NewSystemRuleCatalog(), subjects)
++	if err == nil {
++		t.Error("expected compile error for non-builtin role")
++	}
++}
++
++// --- Effective permissions tests ---
++
++func TestProvider_ComputeEffectivePermissions(t *testing.T) {
++	p, _ := testProvider(t)
++	subjects := map[string]*SubjectPolicy{
++		"local|default|admin": {
++			SubjectID: "local|default|admin",
++			RoleIDs:   []RoleID{RoleAdmin},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	mustPublish(t, p, testSnapshot(t, subjects))
++
++	perms, err := p.ComputeEffectivePermissions("local|default|admin")
++	if err != nil {
++		t.Fatalf("ComputeEffectivePermissions failed: %v", err)
++	}
++	if len(perms) != 9 {
++		t.Errorf("expected 9 permissions, got %d", len(perms))
++	}
++
++	for _, perm := range perms {
++		if perm.Effect != "allow" {
++			t.Errorf("admin should have allow for %s, got %s", perm.CapabilityID, perm.Effect)
++		}
++	}
++}
++
++// --- Bootstrap binding tests ---
++
++func TestBootstrapBinding_ProjectSubjectPolicy(t *testing.T) {
++	b := &BootstrapBinding{
++		SubjectID:      "local|default|admin",
++		Username:       "admin",
++		DefaultRoles:   []RoleID{RoleAdmin},
++		ConsoleAllowed: true,
++		SSHCLIAllowed:  true,
++		SourceVersion:  "v1",
++	}
++
++	policy := b.ProjectSubjectPolicy()
++	if policy.SubjectID != "local|default|admin" {
++		t.Errorf("expected subject ID local|default|admin, got %s", policy.SubjectID)
++	}
++	if len(policy.RoleIDs) != 1 || policy.RoleIDs[0] != RoleAdmin {
++		t.Error("expected builtin:admin role")
++	}
++	if policy.Console != EffectAllow || policy.SSHCLI != EffectAllow {
++		t.Error("expected Console and SSH CLI allowed")
++	}
++}
++
++func TestMergeWithConfigDBPolicy_PreservesLowerBound(t *testing.T) {
++	b := &BootstrapBinding{
++		SubjectID:      "local|default|admin",
++		Username:       "admin",
++		DefaultRoles:   []RoleID{RoleAdmin},
++		ConsoleAllowed: true,
++		SSHCLIAllowed:  true,
++		SourceVersion:  "v1",
++	}
++
++	configDB := &SubjectPolicy{
++		SubjectID: "local|default|admin",
++		RoleIDs:   []RoleID{RoleOperator},
++		Overrides: map[CapabilityID]Effect{
++			CapabilityDiagnosticsPingExecute: EffectDeny,
++		},
++		Console: EffectDeny,
++		SSHCLI:  EffectDeny,
++	}
++
++	merged, err := MergeWithConfigDBPolicy(b, configDB, NewSystemRuleCatalog())
++	if err != nil {
++		t.Fatalf("MergeWithConfigDBPolicy failed: %v", err)
++	}
++
++	hasAdmin := false
++	for _, r := range merged.RoleIDs {
++		if r == RoleAdmin {
++			hasAdmin = true
++		}
++	}
++	if !hasAdmin {
++		t.Error("merged policy must retain builtin:admin from bootstrap")
++	}
++
++	if merged.Console != EffectAllow || merged.SSHCLI != EffectAllow {
++		t.Error("merged policy must retain Console/SSH CLI allow from bootstrap lower bound")
++	}
++
++	if merged.Overrides[CapabilityDiagnosticsPingExecute] != EffectDeny {
++		t.Error("merged policy should keep CONFIG_DB override for non-protected capability")
++	}
++}
++
++func TestValidateLastConsoleAdmin_BootstrapLowerBoundEnsured(t *testing.T) {
++	bootstrap := &BootstrapBinding{
++		SubjectID:      "local|default|admin",
++		Username:       "admin",
++		DefaultRoles:   []RoleID{RoleAdmin},
++		ConsoleAllowed: true,
++		SSHCLIAllowed:  true,
++		SourceVersion:  "v1",
++	}
++
++	subjects := map[string]*SubjectPolicy{
++		"local|default|admin": {
++			SubjectID: "local|default|admin",
++			RoleIDs:   []RoleID{RoleOperator},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectDeny,
++			SSHCLI:    EffectDeny,
++		},
++	}
++
++	err := ValidateLastConsoleAdmin(subjects, bootstrap)
++	if err != nil {
++		t.Errorf("bootstrap lower bound must ensure Console admin survives: %v", err)
++	}
++}
++
++// --- recordingAuditSink for testing ---
++
++type recordingAuditSink struct {
++	events []*AuditEvent
++}
++
++func (s *recordingAuditSink) Write(event *AuditEvent) error {
++	s.events = append(s.events, event)
++	return nil
++}
++
++// --- Defensive copy and static property tests ---
++
++func TestBootstrapBinding_ProjectSubjectPolicy_DeepCopy(t *testing.T) {
++	b := &BootstrapBinding{
++		SubjectID:      "local|default|admin",
++		Username:       "admin",
++		DefaultRoles:   []RoleID{RoleAdmin},
++		ConsoleAllowed: true,
++		SSHCLIAllowed:  true,
++		SourceVersion:  "v1",
++	}
++
++	policy := b.ProjectSubjectPolicy()
++
++	policy.RoleIDs[0] = RoleOperator
++	if b.DefaultRoles[0] != RoleAdmin {
++		t.Error("ProjectSubjectPolicy must deep copy DefaultRoles; mutation leaked to binding")
++	}
++}
++
++func TestSnapshotManager_PublishNilRejected(t *testing.T) {
++	m := NewSnapshotManager()
++	if err := m.Publish(nil); err == nil {
++		t.Error("expected error when publishing nil snapshot")
++	}
++	if m.GetActive() != nil {
++		t.Error("active snapshot must remain nil after rejected publish")
++	}
++}
++
++func TestProvider_PublishSnapshotNilRejected(t *testing.T) {
++	p, _ := testProvider(t)
++	if err := p.PublishSnapshot(nil); err == nil {
++		t.Error("expected error when publishing nil snapshot via Provider")
++	}
++}
++
++func TestCatalog_AllCapabilityIDs_Sorted(t *testing.T) {
++	c := NewCatalog()
++	ids := c.AllCapabilityIDs()
++	if len(ids) != 9 {
++		t.Fatalf("expected 9 capability IDs, got %d", len(ids))
++	}
++	for i := 1; i < len(ids); i++ {
++		if ids[i-1] >= ids[i] {
++			t.Errorf("AllCapabilityIDs not sorted: %s >= %s at index %d", ids[i-1], ids[i], i)
++		}
++	}
++
++	ids2 := c.AllCapabilityIDs()
++	for i := range ids {
++		if ids[i] != ids2[i] {
++			t.Errorf("AllCapabilityIDs not deterministic across calls at index %d", i)
++		}
++	}
++}
++
++func TestSnapshotManager_ConcurrentAccess(t *testing.T) {
++	m := NewSnapshotManager()
++
++	subjects := map[string]*SubjectPolicy{
++		"local|default|admin": {
++			SubjectID: "local|default|admin",
++			RoleIDs:   []RoleID{RoleAdmin},
++			Overrides: make(map[CapabilityID]Effect),
++			Console:   EffectAllow,
++			SSHCLI:    EffectAllow,
++		},
++	}
++	snapshot := testSnapshot(t, subjects)
++	if err := m.Publish(snapshot); err != nil {
++		t.Fatalf("initial publish failed: %v", err)
++	}
++
++	var wg sync.WaitGroup
++	stop := make(chan struct{})
++
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for {
++				select {
++				case <-stop:
++					return
++				default:
++					s := m.GetActive()
++					if s == nil {
++						t.Error("GetActive returned nil after initial publish")
++						return
++					}
++				}
++			}
++		}()
++	}
++
++	for i := 0; i < 50; i++ {
++		if err := m.Publish(snapshot); err != nil {
++			t.Errorf("concurrent publish failed: %v", err)
++		}
++	}
++
++	close(stop)
++	wg.Wait()
++}
++
++func TestBootstrapBindingSource_LoadReturnsDefensiveCopy(t *testing.T) {
++	path := writeBootstrapFile(t)
++	src := NewBootstrapBindingSource(path)
++
++	first, err := src.Load()
++	if err != nil {
++		t.Fatalf("first Load failed: %v", err)
++	}
++
++	first.SubjectID = "tampered"
++	first.Username = "tampered"
++	first.DefaultRoles[0] = RoleOperator
++	first.ConsoleAllowed = false
++
++	second, err := src.Load()
++	if err != nil {
++		t.Fatalf("second Load failed: %v", err)
++	}
++
++	if second.SubjectID != "local|default|admin" {
++		t.Errorf("cached SubjectID was corrupted: got %q", second.SubjectID)
++	}
++	if second.Username != "admin" {
++		t.Errorf("cached Username was corrupted: got %q", second.Username)
++	}
++	if len(second.DefaultRoles) != 1 || second.DefaultRoles[0] != RoleAdmin {
++		t.Errorf("cached DefaultRoles was corrupted: got %v", second.DefaultRoles)
++	}
++	if !second.ConsoleAllowed {
++		t.Error("cached ConsoleAllowed was corrupted")
++	}
++	if !second.SSHCLIAllowed {
++		t.Error("cached SSHCLIAllowed was corrupted")
++	}
++}
+diff --git a/translib/authorization/bootstrap.go b/translib/authorization/bootstrap.go
+new file mode 100644
+index 0000000..b79548c
+--- /dev/null
++++ b/translib/authorization/bootstrap.go
+@@ -0,0 +1,238 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"sync"
++)
++
++// ErrBootstrapUnavailable marks a bootstrap binding load/validation failure.
++// Callers must fail closed (PROVIDER_UNAVAILABLE): CONFIG_DB policy is never
++// applied without the bootstrap lower bound merged in, and there is no
++// fallback to CONFIG_DB defaults or Linux groups.
++var ErrBootstrapUnavailable = errors.New("bootstrap binding unavailable")
++
++// BootstrapBinding represents the immutable build-time admin binding.
++// It is the shared source between Provider and recovery components.
++// The builtin:admin role and Console/SSH CLI channels form an irremovable
++// lower bound that CONFIG_DB policy can augment but never remove or deny.
++type BootstrapBinding struct {
++	SubjectID      string   `json:"subject_id"`
++	Username       string   `json:"username"`
++	DefaultRoles   []RoleID `json:"default_roles"`
++	ConsoleAllowed bool     `json:"console_allowed"`
++	SSHCLIAllowed  bool     `json:"ssh_cli_allowed"`
++	SourceVersion  string   `json:"source_version"`
++}
++
++// BootstrapBindingSource loads and caches the bootstrap binding from a
++// read-only image file. The Provider accesses it with minimal read-only
++// privilege; it never writes to CONFIG_DB or derives from Linux groups.
++type BootstrapBindingSource struct {
++	filePath string
++	mu       sync.Mutex
++	binding  *BootstrapBinding
++}
++
++// NewBootstrapBindingSource creates a source that reads from the given path.
++func NewBootstrapBindingSource(filePath string) *BootstrapBindingSource {
++	return &BootstrapBindingSource{filePath: filePath}
++}
++
++// Load reads and parses the bootstrap binding file. The parsed binding is
++// cached; failures are not cached so a later call may retry.
++func (s *BootstrapBindingSource) Load() (*BootstrapBinding, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++
++	if s.binding != nil {
++		return s.binding.clone(), nil
++	}
++
++	data, err := os.ReadFile(s.filePath)
++	if err != nil {
++		return nil, fmt.Errorf("failed to read bootstrap binding: %w", err)
++	}
++
++	var b BootstrapBinding
++	if err := json.Unmarshal(data, &b); err != nil {
++		return nil, fmt.Errorf("failed to parse bootstrap binding: %w", err)
++	}
++
++	if err := s.validate(&b); err != nil {
++		return nil, fmt.Errorf("invalid bootstrap binding: %w", err)
++	}
++
++	s.binding = &b
++	return s.binding.clone(), nil
++}
++
++func (s *BootstrapBindingSource) validate(b *BootstrapBinding) error {
++	if b.SubjectID == "" {
++		return fmt.Errorf("subject_id is required")
++	}
++	if b.Username == "" {
++		return fmt.Errorf("username is required")
++	}
++
++	hasAdmin := false
++	for _, r := range b.DefaultRoles {
++		if r == RoleAdmin {
++			hasAdmin = true
++			break
++		}
++	}
++	if !hasAdmin {
++		return fmt.Errorf("bootstrap binding must include builtin:admin")
++	}
++
++	if !b.ConsoleAllowed {
++		return fmt.Errorf("bootstrap binding must allow Console channel")
++	}
++	if !b.SSHCLIAllowed {
++		return fmt.Errorf("bootstrap binding must allow SSH CLI channel")
++	}
++
++	return nil
++}
++
++// clone returns a deep copy of the binding so callers cannot mutate cached state.
++func (b *BootstrapBinding) clone() *BootstrapBinding {
++	c := *b
++	c.DefaultRoles = append([]RoleID(nil), b.DefaultRoles...)
++	return &c
++}
++
++// ProjectSubjectPolicy projects the bootstrap binding as a SubjectPolicy
++// that uses the same Provider decision path as normal policies.
++func (b *BootstrapBinding) ProjectSubjectPolicy() *SubjectPolicy {
++	overrides := make(map[CapabilityID]Effect)
++	roles := append([]RoleID(nil), b.DefaultRoles...)
++	return &SubjectPolicy{
++		SubjectID: b.SubjectID,
++		RoleIDs:   roles,
++		Overrides: overrides,
++		Console:   EffectAllow,
++		SSHCLI:    EffectAllow,
++	}
++}
++
++// MergeWithConfigDBPolicy merges the bootstrap lower bound with a CONFIG_DB
++// policy for the same subject. The bootstrap binding's builtin:admin role
++// and Console/SSH CLI channels are irremovable; CONFIG_DB can only add roles
++// and override non-protected capabilities. Overrides targeting protected
++// capabilities are dropped so a CONFIG_DB deny can never shadow the
++// bootstrap lower bound.
++func MergeWithConfigDBPolicy(bootstrap *BootstrapBinding, configDB *SubjectPolicy, ruleCatalog *SystemRuleCatalog) (*SubjectPolicy, error) {
++	if bootstrap == nil {
++		return nil, fmt.Errorf("bootstrap binding is nil")
++	}
++	if configDB == nil {
++		return bootstrap.ProjectSubjectPolicy(), nil
++	}
++
++	if configDB.SubjectID != bootstrap.SubjectID {
++		return nil, fmt.Errorf("subject ID mismatch: bootstrap=%s configdb=%s",
++			bootstrap.SubjectID, configDB.SubjectID)
++	}
++
++	mergedRoleIDs := make(map[RoleID]bool)
++	for _, r := range bootstrap.DefaultRoles {
++		mergedRoleIDs[r] = true
++	}
++	for _, r := range configDB.RoleIDs {
++		mergedRoleIDs[r] = true
++	}
++
++	roleIDs := make([]RoleID, 0, len(mergedRoleIDs))
++	for r := range mergedRoleIDs {
++		roleIDs = append(roleIDs, r)
++	}
++
++	mergedOverrides := make(map[CapabilityID]Effect)
++	for capID, effect := range configDB.Overrides {
++		if ruleCatalog != nil && ruleCatalog.IsProtected(capID) {
++			// Protected capability overrides are ineffective for the
++			// bootstrap-bound subject; they would shadow the lower bound.
++			continue
++		}
++		mergedOverrides[capID] = effect
++	}
++
++	return &SubjectPolicy{
++		SubjectID: configDB.SubjectID,
++		RoleIDs:   roleIDs,
++		Overrides: mergedOverrides,
++		Console:   EffectAllow,
++		SSHCLI:    EffectAllow,
++	}, nil
++}
++
++// ValidateLastConsoleAdmin verifies that at least one PAM-available local
++// admin subject with Console channel allowed and builtin:admin role remains
++// after a policy change. The check uses the merged effective set including
++// bootstrap binding projections.
++func ValidateLastConsoleAdmin(
++	subjects map[string]*SubjectPolicy,
++	bootstrap *BootstrapBinding,
++) error {
++	if bootstrap == nil {
++		return fmt.Errorf("bootstrap binding is required for last-console-admin validation")
++	}
++
++	bootstrapPolicy := bootstrap.ProjectSubjectPolicy()
++
++	effective := make(map[string]*SubjectPolicy)
++	for id, p := range subjects {
++		effective[id] = p
++	}
++
++	if bp, ok := effective[bootstrap.SubjectID]; ok {
++		merged, err := MergeWithConfigDBPolicy(bootstrap, bp, nil)
++		if err != nil {
++			return err
++		}
++		effective[bootstrap.SubjectID] = merged
++	} else {
++		effective[bootstrap.SubjectID] = bootstrapPolicy
++	}
++
++	for _, policy := range effective {
++		if policy.Console != EffectAllow {
++			continue
++		}
++		hasAdmin := false
++		for _, r := range policy.RoleIDs {
++			if r == RoleAdmin {
++				hasAdmin = true
++				break
++			}
++		}
++		if hasAdmin {
++			return nil
++		}
++	}
++
++	return fmt.Errorf("no available Console local admin with builtin:admin remains")
++}
+diff --git a/translib/authorization/capability.go b/translib/authorization/capability.go
+new file mode 100644
+index 0000000..a95dcd1
+--- /dev/null
++++ b/translib/authorization/capability.go
+@@ -0,0 +1,169 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++import "sort"
++
++// CapabilityID represents stable capability identifiers.
++type CapabilityID string
++
++const (
++	CapabilitySystemStatusRead             CapabilityID = "system.status.read"
++	CapabilityInterfaceStatusRead          CapabilityID = "interface.status.read"
++	CapabilityInterfaceAdminStateWrite     CapabilityID = "interface.admin-state.write"
++	CapabilityDiagnosticsPingExecute       CapabilityID = "diagnostics.ping.execute"
++	CapabilityAuthorizationManageWrite     CapabilityID = "authorization.manage.write"
++	CapabilityManagementAccessChannelWrite CapabilityID = "management-access.channel-policy.write"
++	CapabilityAuthorizationSelfEffective   CapabilityID = "authorization.self-effective-permission.read"
++	CapabilityAuditQueryRead               CapabilityID = "audit.query.read"
++	CapabilityDiagnosticsOSShellExecute    CapabilityID = "diagnostics.os-shell.execute"
++)
++
++// Capability represents a unit of authorization.
++type Capability struct {
++	CapabilityID     CapabilityID
++	ObjectKind       string
++	PermissionAction PermissionAction
++	ScopeSchemaID    string
++	Protected        bool
++	AuditClass       string
++}
++
++// Catalog holds the read-only capability catalog.
++type Catalog struct {
++	Capabilities map[CapabilityID]*Capability
++	Version      string
++}
++
++// NewCatalog creates the P0 capability catalog with 9 capabilities.
++func NewCatalog() *Catalog {
++	caps := make(map[CapabilityID]*Capability)
++
++	caps[CapabilitySystemStatusRead] = &Capability{
++		CapabilityID:     CapabilitySystemStatusRead,
++		ObjectKind:       "system",
++		PermissionAction: PermissionActionRead,
++		ScopeSchemaID:    "system-global",
++		Protected:        false,
++		AuditClass:       "status-read",
++	}
++
++	caps[CapabilityInterfaceStatusRead] = &Capability{
++		CapabilityID:     CapabilityInterfaceStatusRead,
++		ObjectKind:       "interface",
++		PermissionAction: PermissionActionRead,
++		ScopeSchemaID:    "interface-name",
++		Protected:        false,
++		AuditClass:       "status-read",
++	}
++
++	caps[CapabilityInterfaceAdminStateWrite] = &Capability{
++		CapabilityID:     CapabilityInterfaceAdminStateWrite,
++		ObjectKind:       "interface",
++		PermissionAction: PermissionActionWrite,
++		ScopeSchemaID:    "interface-name",
++		Protected:        false,
++		AuditClass:       "config-write",
++	}
++
++	caps[CapabilityDiagnosticsPingExecute] = &Capability{
++		CapabilityID:     CapabilityDiagnosticsPingExecute,
++		ObjectKind:       "diagnostics",
++		PermissionAction: PermissionActionExecute,
++		ScopeSchemaID:    "ping-target",
++		Protected:        false,
++		AuditClass:       "diagnostics-execute",
++	}
++
++	caps[CapabilityAuthorizationManageWrite] = &Capability{
++		CapabilityID:     CapabilityAuthorizationManageWrite,
++		ObjectKind:       "authorization",
++		PermissionAction: PermissionActionWrite,
++		ScopeSchemaID:    "subject-or-policy",
++		Protected:        true,
++		AuditClass:       "authorization-write",
++	}
++
++	caps[CapabilityManagementAccessChannelWrite] = &Capability{
++		CapabilityID:     CapabilityManagementAccessChannelWrite,
++		ObjectKind:       "management-access",
++		PermissionAction: PermissionActionWrite,
++		ScopeSchemaID:    "subject-channel",
++		Protected:        true,
++		AuditClass:       "channel-policy-write",
++	}
++
++	caps[CapabilityAuthorizationSelfEffective] = &Capability{
++		CapabilityID:     CapabilityAuthorizationSelfEffective,
++		ObjectKind:       "authorization",
++		PermissionAction: PermissionActionRead,
++		ScopeSchemaID:    "self-only",
++		Protected:        false,
++		AuditClass:       "self-query",
++	}
++
++	caps[CapabilityAuditQueryRead] = &Capability{
++		CapabilityID:     CapabilityAuditQueryRead,
++		ObjectKind:       "audit",
++		PermissionAction: PermissionActionRead,
++		ScopeSchemaID:    "audit-filter",
++		Protected:        true,
++		AuditClass:       "audit-query",
++	}
++
++	caps[CapabilityDiagnosticsOSShellExecute] = &Capability{
++		CapabilityID:     CapabilityDiagnosticsOSShellExecute,
++		ObjectKind:       "diagnostics",
++		PermissionAction: PermissionActionExecute,
++		ScopeSchemaID:    "local-session",
++		Protected:        true,
++		AuditClass:       "shell-execute",
++	}
++
++	return &Catalog{
++		Capabilities: caps,
++		Version:      "p0-v1",
++	}
++}
++
++// GetCapability retrieves a capability by ID.
++func (c *Catalog) GetCapability(id CapabilityID) (*Capability, bool) {
++	cap, ok := c.Capabilities[id]
++	return cap, ok
++}
++
++// IsProtected returns true if the capability is protected.
++func (c *Catalog) IsProtected(id CapabilityID) bool {
++	cap, ok := c.Capabilities[id]
++	if !ok {
++		return false
++	}
++	return cap.Protected
++}
++
++// AllCapabilityIDs returns all capability IDs in the catalog.
++func (c *Catalog) AllCapabilityIDs() []CapabilityID {
++	ids := make([]CapabilityID, 0, len(c.Capabilities))
++	for id := range c.Capabilities {
++		ids = append(ids, id)
++	}
++	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
++	return ids
++}
+diff --git a/translib/authorization/entry_mapping.go b/translib/authorization/entry_mapping.go
+new file mode 100644
+index 0000000..69fbbe6
+--- /dev/null
++++ b/translib/authorization/entry_mapping.go
+@@ -0,0 +1,294 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++// EntryMapping maps a protocol entry to capabilities, scope, and executor.
++type EntryMapping struct {
++	EntryID        string
++	EntryType      EntryType
++	Selector       string
++	ProtocolOp     string
++	AllowedFields  []string
++	ScopeParserID  string
++	CapabilityIDs  []CapabilityID
++	ExecutorID     string
++	CatalogVersion string
++}
++
++// EntryMappingCatalog holds the read-only entry mapping catalog.
++type EntryMappingCatalog struct {
++	Entries    map[string]*EntryMapping
++	BySelector map[EntryType]map[string]*EntryMapping
++	Version    string
++}
++
++// NewEntryMappingCatalog creates the P0 entry mapping catalog.
++func NewEntryMappingCatalog() *EntryMappingCatalog {
++	entries := make(map[string]*EntryMapping)
++	bySelector := map[EntryType]map[string]*EntryMapping{
++		EntryTypeKlish:    make(map[string]*EntryMapping),
++		EntryTypeRESTCONF: make(map[string]*EntryMapping),
++		EntryTypeGNMI:     make(map[string]*EntryMapping),
++	}
++
++	register := func(em *EntryMapping) {
++		entries[em.EntryID] = em
++		if m, ok := bySelector[em.EntryType]; ok {
++			m[em.Selector] = em
++		}
++	}
++
++	register(&EntryMapping{
++		EntryID:        "klish.system.status",
++		EntryType:      EntryTypeKlish,
++		Selector:       "show-system",
++		ProtocolOp:     "read",
++		AllowedFields:  []string{"hostname", "current-time", "boot-time", "cpu", "memory"},
++		ScopeParserID:  "system-global",
++		CapabilityIDs:  []CapabilityID{CapabilitySystemStatusRead},
++		ExecutorID:     "opencfg-system-adapter",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "klish.interface.status",
++		EntryType:      EntryTypeKlish,
++		Selector:       "show-interface",
++		ProtocolOp:     "read",
++		AllowedFields:  []string{"name", "description", "admin-status", "oper-status", "speed", "mtu"},
++		ScopeParserID:  "interface-name",
++		CapabilityIDs:  []CapabilityID{CapabilityInterfaceStatusRead},
++		ExecutorID:     "opencfg-interfaces-adapter",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "klish.interface.shutdown",
++		EntryType:      EntryTypeKlish,
++		Selector:       "shutdown",
++		ProtocolOp:     "write",
++		AllowedFields:  []string{"config/enabled"},
++		ScopeParserID:  "interface-name",
++		CapabilityIDs:  []CapabilityID{CapabilityInterfaceAdminStateWrite},
++		ExecutorID:     "config-enabled-adapter",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "klish.interface.no-shutdown",
++		EntryType:      EntryTypeKlish,
++		Selector:       "no-shutdown",
++		ProtocolOp:     "write",
++		AllowedFields:  []string{"config/enabled"},
++		ScopeParserID:  "interface-name",
++		CapabilityIDs:  []CapabilityID{CapabilityInterfaceAdminStateWrite},
++		ExecutorID:     "config-enabled-adapter",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "klish.diagnostics.ping",
++		EntryType:      EntryTypeKlish,
++		Selector:       "ping",
++		ProtocolOp:     "execute",
++		AllowedFields:  []string{"address-family", "target", "count", "timeout"},
++		ScopeParserID:  "ping-target",
++		CapabilityIDs:  []CapabilityID{CapabilityDiagnosticsPingExecute},
++		ExecutorID:     "diagnostics-ping-adapter",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "klish.authorization.manage",
++		EntryType:      EntryTypeKlish,
++		Selector:       "authorization-policy",
++		ProtocolOp:     "write",
++		AllowedFields:  []string{"role-ids", "overrides", "console", "ssh-cli"},
++		ScopeParserID:  "subject-or-policy",
++		CapabilityIDs:  []CapabilityID{CapabilityAuthorizationManageWrite},
++		ExecutorID:     "policy-transaction-manager",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "klish.management-access.channel-policy",
++		EntryType:      EntryTypeKlish,
++		Selector:       "channel-policy",
++		ProtocolOp:     "write",
++		AllowedFields:  []string{"console", "ssh-cli"},
++		ScopeParserID:  "subject-channel",
++		CapabilityIDs:  []CapabilityID{CapabilityManagementAccessChannelWrite},
++		ExecutorID:     "policy-transaction-manager",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "klish.authorization.self-effective",
++		EntryType:      EntryTypeKlish,
++		Selector:       "show-authorization-effective",
++		ProtocolOp:     "read",
++		AllowedFields:  []string{"capability", "effect", "source-type"},
++		ScopeParserID:  "self-only",
++		CapabilityIDs:  []CapabilityID{CapabilityAuthorizationSelfEffective},
++		ExecutorID:     "authorization-state-query",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "klish.audit.query",
++		EntryType:      EntryTypeKlish,
++		Selector:       "show-audit",
++		ProtocolOp:     "read",
++		AllowedFields:  []string{"time", "subject", "session", "capability", "result"},
++		ScopeParserID:  "audit-filter",
++		CapabilityIDs:  []CapabilityID{CapabilityAuditQueryRead},
++		ExecutorID:     "audit-query-adapter",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "klish.diagnostics.os-shell",
++		EntryType:      EntryTypeKlish,
++		Selector:       "bash",
++		ProtocolOp:     "execute",
++		AllowedFields:  []string{},
++		ScopeParserID:  "local-session",
++		CapabilityIDs:  []CapabilityID{CapabilityDiagnosticsOSShellExecute},
++		ExecutorID:     "fixed-shell-adapter",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "restconf.system.status",
++		EntryType:      EntryTypeRESTCONF,
++		Selector:       "/openconfig-system:system/state",
++		ProtocolOp:     "GET",
++		AllowedFields:  []string{"hostname", "current-time", "boot-time", "cpus", "memory"},
++		ScopeParserID:  "system-global",
++		CapabilityIDs:  []CapabilityID{CapabilitySystemStatusRead},
++		ExecutorID:     "opencfg-system-adapter",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "restconf.interface.status",
++		EntryType:      EntryTypeRESTCONF,
++		Selector:       "/openconfig-interfaces:interfaces/interface/state",
++		ProtocolOp:     "GET",
++		AllowedFields:  []string{"name", "description", "admin-status", "oper-status", "speed", "mtu"},
++		ScopeParserID:  "interface-name",
++		CapabilityIDs:  []CapabilityID{CapabilityInterfaceStatusRead},
++		ExecutorID:     "opencfg-interfaces-adapter",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "restconf.interface.admin-state",
++		EntryType:      EntryTypeRESTCONF,
++		Selector:       "/openconfig-interfaces:interfaces/interface/config/enabled",
++		ProtocolOp:     "PATCH",
++		AllowedFields:  []string{"enabled"},
++		ScopeParserID:  "interface-name",
++		CapabilityIDs:  []CapabilityID{CapabilityInterfaceAdminStateWrite},
++		ExecutorID:     "config-enabled-adapter",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "restconf.authorization.self-effective",
++		EntryType:      EntryTypeRESTCONF,
++		Selector:       "/sonic-authorization:authorization/state/self-effective-permissions",
++		ProtocolOp:     "GET",
++		AllowedFields:  []string{"capability", "effect", "source-type"},
++		ScopeParserID:  "self-only",
++		CapabilityIDs:  []CapabilityID{CapabilityAuthorizationSelfEffective},
++		ExecutorID:     "authorization-state-query",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "gnmi.system.status",
++		EntryType:      EntryTypeGNMI,
++		Selector:       "/openconfig-system:system/state",
++		ProtocolOp:     "Get",
++		AllowedFields:  []string{"hostname", "current-time", "boot-time", "cpus", "memory"},
++		ScopeParserID:  "system-global",
++		CapabilityIDs:  []CapabilityID{CapabilitySystemStatusRead},
++		ExecutorID:     "opencfg-system-adapter",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "gnmi.interface.status",
++		EntryType:      EntryTypeGNMI,
++		Selector:       "/openconfig-interfaces:interfaces/interface/state",
++		ProtocolOp:     "Get",
++		AllowedFields:  []string{"name", "description", "admin-status", "oper-status", "speed", "mtu"},
++		ScopeParserID:  "interface-name",
++		CapabilityIDs:  []CapabilityID{CapabilityInterfaceStatusRead},
++		ExecutorID:     "opencfg-interfaces-adapter",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "gnmi.interface.admin-state",
++		EntryType:      EntryTypeGNMI,
++		Selector:       "/openconfig-interfaces:interfaces/interface/config/enabled",
++		ProtocolOp:     "Set",
++		AllowedFields:  []string{"enabled"},
++		ScopeParserID:  "interface-name",
++		CapabilityIDs:  []CapabilityID{CapabilityInterfaceAdminStateWrite},
++		ExecutorID:     "config-enabled-adapter",
++		CatalogVersion: "p0-v1",
++	})
++
++	register(&EntryMapping{
++		EntryID:        "gnmi.authorization.self-effective",
++		EntryType:      EntryTypeGNMI,
++		Selector:       "/sonic-authorization:authorization/state/self-effective-permissions",
++		ProtocolOp:     "Get",
++		AllowedFields:  []string{"capability", "effect", "source-type"},
++		ScopeParserID:  "self-only",
++		CapabilityIDs:  []CapabilityID{CapabilityAuthorizationSelfEffective},
++		ExecutorID:     "authorization-state-query",
++		CatalogVersion: "p0-v1",
++	})
++
++	return &EntryMappingCatalog{
++		Entries:    entries,
++		BySelector: bySelector,
++		Version:    "p0-v1",
++	}
++}
++
++// Lookup finds an entry mapping by entry type and selector.
++func (c *EntryMappingCatalog) Lookup(entryType EntryType, selector string) (*EntryMapping, bool) {
++	if m, ok := c.BySelector[entryType]; ok {
++		em, found := m[selector]
++		return em, found
++	}
++	return nil, false
++}
++
++// GetByID retrieves an entry mapping by entry ID.
++func (c *EntryMappingCatalog) GetByID(entryID string) (*EntryMapping, bool) {
++	em, ok := c.Entries[entryID]
++	return em, ok
++}
+diff --git a/translib/authorization/evidence.go b/translib/authorization/evidence.go
+new file mode 100644
+index 0000000..deaa1d5
+--- /dev/null
++++ b/translib/authorization/evidence.go
+@@ -0,0 +1,153 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++import (
++	"crypto/hmac"
++	"crypto/sha256"
++	"encoding/binary"
++	"encoding/hex"
++	"fmt"
++	"time"
++)
++
++const evidenceTTL = 30 * time.Second
++
++// Evidence binds an authorization decision to a specific request and subject.
++type Evidence struct {
++	EvidenceID    string
++	SubjectID     string
++	CallerID      string
++	EntryID       string
++	CapabilityIDs []string
++	ScopeDigest   string
++	RequestDigest string
++	PolicyVersion string
++	IssuedAt      time.Time
++	ExpiresAt     time.Time
++	CorrelationID string
++	IntegrityTag  string
++}
++
++// EvidenceSigner signs and verifies evidence integrity.
++type EvidenceSigner struct {
++	key []byte
++}
++
++// NewEvidenceSigner creates a signer with the given HMAC key.
++func NewEvidenceSigner(key []byte) *EvidenceSigner {
++	return &EvidenceSigner{key: key}
++}
++
++// Sign computes and sets the integrity tag on the evidence.
++func (s *EvidenceSigner) Sign(e *Evidence) {
++	mac := hmac.New(sha256.New, s.key)
++	mac.Write(e.canonicalBytes())
++	e.IntegrityTag = hex.EncodeToString(mac.Sum(nil))
++}
++
++// Verify checks the evidence integrity tag and expiration.
++func (s *EvidenceSigner) Verify(e *Evidence) error {
++	if e == nil {
++		return fmt.Errorf("evidence is nil")
++	}
++
++	now := time.Now()
++	if now.After(e.ExpiresAt) {
++		return fmt.Errorf("evidence expired")
++	}
++
++	if e.IntegrityTag == "" {
++		return fmt.Errorf("evidence has no integrity tag")
++	}
++
++	mac := hmac.New(sha256.New, s.key)
++	mac.Write(e.canonicalBytes())
++	expected := hex.EncodeToString(mac.Sum(nil))
++
++	if !hmac.Equal([]byte(e.IntegrityTag), []byte(expected)) {
++		return fmt.Errorf("evidence integrity tag mismatch")
++	}
++
++	return nil
++}
++
++// Validate checks evidence fields match the given request context.
++func (e *Evidence) Validate(
++	subjectID string,
++	callerID string,
++	entryID string,
++	scopeDigest string,
++	requestDigest string,
++	policyVersion string,
++) error {
++	if e.SubjectID != subjectID {
++		return fmt.Errorf("evidence subject mismatch: got %s, want %s", e.SubjectID, subjectID)
++	}
++	if e.CallerID != callerID {
++		return fmt.Errorf("evidence caller mismatch: got %s, want %s", e.CallerID, callerID)
++	}
++	if e.EntryID != entryID {
++		return fmt.Errorf("evidence entry mismatch: got %s, want %s", e.EntryID, entryID)
++	}
++	if e.ScopeDigest != scopeDigest {
++		return fmt.Errorf("evidence scope digest mismatch")
++	}
++	if e.RequestDigest != requestDigest {
++		return fmt.Errorf("evidence request digest mismatch")
++	}
++	if e.PolicyVersion != policyVersion {
++		return fmt.Errorf("evidence policy version mismatch: got %s, want %s", e.PolicyVersion, policyVersion)
++	}
++	return nil
++}
++
++// appendCanonicalField length-prefixes each field so the encoding is
++// unambiguous: no two different field sequences can produce the same byte
++// stream (plain concatenation would allow tag reuse across field boundaries).
++func appendCanonicalField(buf []byte, s string) []byte {
++	var lb [4]byte
++	binary.BigEndian.PutUint32(lb[:], uint32(len(s)))
++	buf = append(buf, lb[:]...)
++	return append(buf, s...)
++}
++
++func (e *Evidence) canonicalBytes() []byte {
++	var buf []byte
++	buf = appendCanonicalField(buf, e.EvidenceID)
++	buf = appendCanonicalField(buf, e.SubjectID)
++	buf = appendCanonicalField(buf, e.CallerID)
++	buf = appendCanonicalField(buf, e.EntryID)
++	var cb [4]byte
++	binary.BigEndian.PutUint32(cb[:], uint32(len(e.CapabilityIDs)))
++	buf = append(buf, cb[:]...)
++	for _, c := range e.CapabilityIDs {
++		buf = appendCanonicalField(buf, c)
++	}
++	buf = appendCanonicalField(buf, e.ScopeDigest)
++	buf = appendCanonicalField(buf, e.RequestDigest)
++	buf = appendCanonicalField(buf, e.PolicyVersion)
++	// UTC RFC3339Nano is stable across processes; time.Time.String() may
++	// include a monotonic clock reading and is not portable.
++	buf = appendCanonicalField(buf, e.IssuedAt.UTC().Format(time.RFC3339Nano))
++	buf = appendCanonicalField(buf, e.ExpiresAt.UTC().Format(time.RFC3339Nano))
++	buf = appendCanonicalField(buf, e.CorrelationID)
++	return buf
++}
+diff --git a/translib/authorization/provider.go b/translib/authorization/provider.go
+new file mode 100644
+index 0000000..bdf977f
+--- /dev/null
++++ b/translib/authorization/provider.go
+@@ -0,0 +1,706 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++import (
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"sync/atomic"
++	"time"
++)
++
++// Provider is the unified authorization decision engine.
++// It implements the P0 authorization algorithm exactly once; both in-process
++// callers (RESTCONF/gNMI) and Klish IPC use the same contract vector.
++type Provider struct {
++	snapshots    *SnapshotManager
++	signer       *EvidenceSigner
++	auditSink    AuditSink
++	catalog      *Catalog
++	roleCatalog  *RoleCatalog
++	entryCatalog *EntryMappingCatalog
++	ruleCatalog  *SystemRuleCatalog
++	bootstrap    *BootstrapBindingSource
++}
++
++// ProviderConfig holds Provider initialization parameters.
++type ProviderConfig struct {
++	SignerKey     []byte
++	AuditSink     AuditSink
++	Catalog       *Catalog
++	RoleCatalog   *RoleCatalog
++	EntryCatalog  *EntryMappingCatalog
++	RuleCatalog   *SystemRuleCatalog
++	BootstrapPath string
++}
++
++// NewProvider creates a new authorization Provider.
++// Returns an error if essential catalogs, the audit sink, or the evidence
++// signing key are missing (fail-close at construction).
++func NewProvider(config *ProviderConfig) (*Provider, error) {
++	if config == nil {
++		return nil, fmt.Errorf("provider config is nil")
++	}
++	if config.Catalog == nil || config.RoleCatalog == nil || config.EntryCatalog == nil || config.RuleCatalog == nil {
++		return nil, fmt.Errorf("provider requires all catalogs to be non-nil")
++	}
++	if config.AuditSink == nil {
++		return nil, fmt.Errorf("provider requires a non-nil audit sink (fail-close)")
++	}
++	if len(config.SignerKey) == 0 {
++		return nil, fmt.Errorf("provider requires a non-empty signer key (fail-close)")
++	}
++
++	p := &Provider{
++		snapshots:    NewSnapshotManager(),
++		signer:       NewEvidenceSigner(config.SignerKey),
++		auditSink:    config.AuditSink,
++		catalog:      config.Catalog,
++		roleCatalog:  config.RoleCatalog,
++		entryCatalog: config.EntryCatalog,
++		ruleCatalog:  config.RuleCatalog,
++	}
++
++	if config.BootstrapPath != "" {
++		p.bootstrap = NewBootstrapBindingSource(config.BootstrapPath)
++	}
++
++	return p, nil
++}
++
++// Authorize performs the unified authorization decision.
++//
++// Decision order (fixed):
++//  1. Validate subject and caller
++//  2. Load active snapshot or deny (PROVIDER_UNAVAILABLE)
++//  3. Match entry mapping or deny (ENTRY_NOT_FOUND)
++//  4. Validate entry type, operation, fields, scope, request digest
++//  5. Resolve subject policy (with bootstrap merge; bootstrap load failure
++//     fails closed with PROVIDER_UNAVAILABLE)
++//  6. Check channel policy if applicable
++//  7. Verify non-empty role set
++//  8. Union role allow sets
++//  9. For each required capability:
++//     a. System constraint deny (SYSTEM_CONSTRAINT_DENIED)
++//     b. Mandatory grant bypass (system-mandatory)
++//     c. User deny (USER_DENY)
++//     d. Protected qualification (PROTECTED_CAPABILITY_DENIED)
++//     e. User allow
++//     f. Role allow
++//     g. Default deny
++//  10. Audit decision or deny (AUDIT_UNAVAILABLE)
++//  11. Issue evidence on allow
++func (p *Provider) Authorize(req *AuthorizationRequest) (*Decision, error) {
++	if req == nil {
++		return p.denyWithAudit("", nil, nil, ReasonSubjectInvalid, "request is nil")
++	}
++
++	if err := req.Subject.Validate(); err != nil {
++		return p.denyWithAudit(req.CorrelationID, req.Subject, nil, ReasonSubjectInvalid, err.Error())
++	}
++
++	if req.CallerID == "" {
++		return p.denyWithAudit(req.CorrelationID, req.Subject, nil, ReasonSubjectInvalid, "caller_id is required")
++	}
++
++	snapshot := p.snapshots.GetActive()
++	if snapshot == nil {
++		return p.denyWithAudit(req.CorrelationID, req.Subject, nil, ReasonProviderUnavailable, "no active policy snapshot")
++	}
++
++	mapping := p.matchEntry(snapshot, req)
++	if mapping == nil {
++		return p.denyWithAudit(req.CorrelationID, req.Subject, nil, ReasonEntryNotFound, "no entry mapping found")
++	}
++
++	if len(mapping.CapabilityIDs) == 0 {
++		return p.denyWithAudit(req.CorrelationID, req.Subject, mapping, ReasonCapabilityNotFound,
++			"entry "+mapping.EntryID+" maps to no capabilities")
++	}
++
++	if req.EntryType != "" && mapping.EntryType != req.EntryType {
++		return p.denyWithAudit(req.CorrelationID, req.Subject, mapping, ReasonEntryNotFound,
++			fmt.Sprintf("entry type %q does not match entry %s type %q", req.EntryType, mapping.EntryID, mapping.EntryType))
++	}
++
++	if err := p.validateOperationFieldsScope(mapping, req); err != nil {
++		return p.denyWithAudit(req.CorrelationID, req.Subject, mapping, ReasonEntryNotFound, err.Error())
++	}
++
++	if mapping.ScopeParserID != "" && req.Scope == "" {
++		return p.denyWithAudit(req.CorrelationID, req.Subject, mapping, ReasonEntryNotFound,
++			"scope is required for entry "+mapping.EntryID)
++	}
++
++	if req.RequestDigest == "" {
++		return p.denyWithAudit(req.CorrelationID, req.Subject, mapping, ReasonEvidenceInvalid,
++			"request digest is required to bind evidence")
++	}
++
++	policy, err := p.resolveSubjectPolicy(snapshot, req.Subject.SubjectID)
++	if err != nil {
++		if errors.Is(err, ErrBootstrapUnavailable) {
++			return p.denyWithAudit(req.CorrelationID, req.Subject, mapping, ReasonProviderUnavailable, err.Error())
++		}
++		return p.denyWithAudit(req.CorrelationID, req.Subject, mapping, ReasonSubjectPolicyNotFound, err.Error())
++	}
++	if policy == nil {
++		return p.denyWithAudit(req.CorrelationID, req.Subject, mapping, ReasonSubjectPolicyNotFound, "subject policy not found")
++	}
++
++	if channelDeny := p.checkChannelPolicy(policy, req); channelDeny != nil {
++		return p.denyWithAudit(req.CorrelationID, req.Subject, mapping, ReasonChannelDenied, channelDeny.Error())
++	}
++
++	if len(policy.RoleIDs) == 0 {
++		return p.denyWithAudit(req.CorrelationID, req.Subject, mapping, ReasonNoEffectiveRole, "subject has no effective roles")
++	}
++
++	roleAllow := p.unionRoleAllow(snapshot, policy.RoleIDs)
++
++	matchedRuleID := ""
++	for _, capID := range mapping.CapabilityIDs {
++		decision := p.evaluateCapability(snapshot, policy, capID, roleAllow, req)
++		if !decision.Allowed {
++			decision.PolicyVersion = snapshot.PolicyVersion
++			decision.CatalogVersion = snapshot.CatalogVersion
++			if auditErr := p.writeAuditEvent(req, mapping, capID, decision, policy); auditErr != nil {
++				return p.denyDecision(req.CorrelationID, req.Subject, ReasonAuditUnavailable, "audit write failed")
++			}
++			return decision, nil
++		}
++		if decision.MatchedRuleID != "" {
++			matchedRuleID = decision.MatchedRuleID
++		}
++	}
++
++	decision := &Decision{
++		Allowed:        true,
++		CapabilityIDs:  capabilityIDsToStrings(mapping.CapabilityIDs),
++		Scope:          req.Scope,
++		PolicyVersion:  snapshot.PolicyVersion,
++		CatalogVersion: snapshot.CatalogVersion,
++		CorrelationID:  req.CorrelationID,
++		MatchedRuleID:  matchedRuleID,
++	}
++
++	evidence, err := p.issueEvidence(req, mapping, snapshot)
++	if err != nil {
++		return p.denyWithAudit(req.CorrelationID, req.Subject, mapping, ReasonAuditUnavailable, "failed to issue evidence")
++	}
++	decision.Evidence = evidence
++
++	if auditErr := p.writeAuditEvent(req, mapping, mapping.CapabilityIDs[0], decision, policy); auditErr != nil {
++		return p.denyDecision(req.CorrelationID, req.Subject, ReasonAuditUnavailable, "audit write failed")
++	}
++
++	return decision, nil
++}
++
++// resolveSubjectPolicy looks up the subject's policy, merging with the
++// bootstrap binding lower bound if applicable. When a bootstrap source is
++// configured, a load failure fails closed: CONFIG_DB policy is never applied
++// without the bootstrap lower bound merged in.
++func (p *Provider) resolveSubjectPolicy(snapshot *PolicySnapshot, subjectID string) (*SubjectPolicy, error) {
++	policy, exists := snapshot.Subjects[subjectID]
++
++	if p.bootstrap != nil {
++		binding, err := p.bootstrap.Load()
++		if err != nil {
++			return nil, fmt.Errorf("%w: %v", ErrBootstrapUnavailable, err)
++		}
++		if binding.SubjectID == subjectID {
++			if !exists {
++				return binding.ProjectSubjectPolicy(), nil
++			}
++			return MergeWithConfigDBPolicy(binding, policy, p.ruleCatalog)
++		}
++	}
++
++	if !exists {
++		return nil, nil
++	}
++	return policy, nil
++}
++
++// checkChannelPolicy validates Console/SSH CLI channel access.
++// Channels are fail-close: an explicit allow is required.
++// Returns nil if the channel is allowed, or an error describing the denial.
++func (p *Provider) checkChannelPolicy(policy *SubjectPolicy, req *AuthorizationRequest) error {
++	if req.Subject.EntryType == "" {
++		return nil
++	}
++
++	switch req.Subject.EntryType {
++	case EntryTypeKlish:
++		if req.Subject.IsConsoleSession() {
++			if policy.Console != EffectAllow {
++				return fmt.Errorf("console channel not allowed for subject %s", req.Subject.SubjectID)
++			}
++		} else {
++			if policy.SSHCLI != EffectAllow {
++				return fmt.Errorf("ssh-cli channel not allowed for subject %s", req.Subject.SubjectID)
++			}
++		}
++	}
++
++	return nil
++}
++
++// matchEntry finds the entry mapping for the request, using only the active
++// snapshot's indexes (never a hot-updated catalog).
++func (p *Provider) matchEntry(snapshot *PolicySnapshot, req *AuthorizationRequest) *EntryMapping {
++	if req.EntryID != "" {
++		if em, ok := snapshot.EntryIndex[req.EntryID]; ok {
++			return em
++		}
++	}
++
++	if req.EntryType != "" && req.NormalizedPath != "" {
++		if m, ok := snapshot.SelectorIndex[req.EntryType]; ok {
++			if em, ok := m[req.NormalizedPath]; ok {
++				return em
++			}
++		}
++	}
++
++	return nil
++}
++
++// validateOperationFieldsScope checks that requested fields are within the
++// entry mapping's allowed set and the protocol operation matches.
++func (p *Provider) validateOperationFieldsScope(mapping *EntryMapping, req *AuthorizationRequest) error {
++	for _, field := range req.RequestedFields {
++		found := false
++		for _, allowed := range mapping.AllowedFields {
++			if field == allowed {
++				found = true
++				break
++			}
++		}
++		if !found {
++			return fmt.Errorf("field %q not in allowed fields for entry %s", field, mapping.EntryID)
++		}
++	}
++
++	if mapping.ProtocolOp != "" && req.ProtocolOp != "" {
++		if mapping.ProtocolOp != req.ProtocolOp {
++			return fmt.Errorf("protocol operation %q does not match entry %s expected %q",
++				req.ProtocolOp, mapping.EntryID, mapping.ProtocolOp)
++		}
++	}
++
++	return nil
++}
++
++// unionRoleAllow computes the union of all role allow sets.
++func (p *Provider) unionRoleAllow(snapshot *PolicySnapshot, roleIDs []RoleID) map[CapabilityID]bool {
++	union := make(map[CapabilityID]bool)
++	for _, roleID := range roleIDs {
++		if caps, ok := snapshot.RoleIndex[roleID]; ok {
++			for capID := range caps {
++				union[capID] = true
++			}
++		}
++	}
++	return union
++}
++
++// ruleIDFor returns the stable rule ID registered for a capability in the
++// given system rule set, or "" if none is registered.
++func (p *Provider) ruleIDFor(rules map[CapabilityID]*SystemRule, capID CapabilityID) string {
++	if rules == nil {
++		return ""
++	}
++	if r, ok := rules[capID]; ok && r != nil {
++		return r.RuleID
++	}
++	return ""
++}
++
++// evaluateCapability applies the fixed priority decision algorithm for one capability.
++//
++// Priority: system-constraint > system-mandatory > user-deny > protected-check > user-allow > role-allow > default-deny
++func (p *Provider) evaluateCapability(
++	snapshot *PolicySnapshot,
++	policy *SubjectPolicy,
++	capID CapabilityID,
++	roleAllow map[CapabilityID]bool,
++	req *AuthorizationRequest,
++) *Decision {
++
++	if systemDeny := p.checkSystemConstraint(snapshot, policy, capID, req); systemDeny != nil {
++		return systemDeny
++	}
++
++	if snapshot.MandatoryIndex[capID] {
++		d := p.allowDecision(snapshot, capID, req)
++		d.MatchedRuleID = p.ruleIDFor(p.ruleCatalog.MandatoryRules, capID)
++		return d
++	}
++
++	if effect, ok := policy.Overrides[capID]; ok && effect == EffectDeny {
++		return p.denyDecision(req.CorrelationID, req.Subject, ReasonUserDeny, "user explicit deny for "+string(capID))
++	}
++
++	if snapshot.ProtectedIndex[capID] {
++		if !p.protectedQualification(policy, capID, req) {
++			d := p.denyDecision(req.CorrelationID, req.Subject, ReasonProtectedCapabilityDenied,
++				"protected capability "+string(capID)+" qualification not met")
++			d.MatchedRuleID = p.ruleIDFor(p.ruleCatalog.ProtectedRules, capID)
++			return d
++		}
++	}
++
++	if effect, ok := policy.Overrides[capID]; ok && effect == EffectAllow {
++		return p.allowDecision(snapshot, capID, req)
++	}
++
++	if roleAllow[capID] {
++		return p.allowDecision(snapshot, capID, req)
++	}
++
++	return p.denyDecision(req.CorrelationID, req.Subject, ReasonDefaultDeny, "no matching allow rule for "+string(capID))
++}
++
++// checkSystemConstraint checks system-level constraints like last-console-admin
++// and the Bash-specific identity_source + continuous admin binding rule.
++func (p *Provider) checkSystemConstraint(
++	snapshot *PolicySnapshot,
++	policy *SubjectPolicy,
++	capID CapabilityID,
++	req *AuthorizationRequest,
++) *Decision {
++	if capID == CapabilityDiagnosticsOSShellExecute {
++		if req.Subject.IdentitySource != IdentitySourceLocal {
++			d := p.denyDecision(req.CorrelationID, req.Subject, ReasonSystemConstraintDenied,
++				"os-shell requires identity_source=local")
++			d.MatchedRuleID = p.ruleIDFor(p.ruleCatalog.ProtectedRules, capID)
++			return d
++		}
++		if !p.hasRole(policy, RoleAdmin) {
++			d := p.denyDecision(req.CorrelationID, req.Subject, ReasonSystemConstraintDenied,
++				"os-shell requires continuous builtin:admin binding")
++			d.MatchedRuleID = p.ruleIDFor(p.ruleCatalog.ProtectedRules, capID)
++			return d
++		}
++	}
++
++	return nil
++}
++
++// protectedRoleQualification reports whether the subject's role bindings
++// qualify it for a protected capability. User allow never qualifies.
++func (p *Provider) protectedRoleQualification(policy *SubjectPolicy, capID CapabilityID) bool {
++	switch capID {
++	case CapabilityAuthorizationManageWrite:
++		return p.hasRole(policy, RoleAdmin)
++	case CapabilityManagementAccessChannelWrite:
++		return p.hasRole(policy, RoleAdmin) || p.hasRole(policy, RoleSecAdmin)
++	case CapabilityAuditQueryRead:
++		return p.hasRole(policy, RoleAdmin) || p.hasRole(policy, RoleSecAdmin)
++	case CapabilityDiagnosticsOSShellExecute:
++		return p.hasRole(policy, RoleAdmin)
++	}
++	return false
++}
++
++// protectedQualification checks if the subject qualifies for a protected
++// capability for this request. User allow cannot grant protected
++// capabilities; only role templates can. diagnostics.os-shell.execute
++// additionally requires identity_source=local on the live request.
++func (p *Provider) protectedQualification(policy *SubjectPolicy, capID CapabilityID, req *AuthorizationRequest) bool {
++	if !p.protectedRoleQualification(policy, capID) {
++		return false
++	}
++	if capID == CapabilityDiagnosticsOSShellExecute {
++		if req == nil || req.Subject == nil {
++			return false
++		}
++		return req.Subject.IdentitySource == IdentitySourceLocal
++	}
++	return true
++}
++
++func (p *Provider) hasRole(policy *SubjectPolicy, roleID RoleID) bool {
++	for _, r := range policy.RoleIDs {
++		if r == roleID {
++			return true
++		}
++	}
++	return false
++}
++
++func (p *Provider) allowDecision(snapshot *PolicySnapshot, capID CapabilityID, req *AuthorizationRequest) *Decision {
++	return &Decision{
++		Allowed:        true,
++		CapabilityIDs:  []string{string(capID)},
++		Scope:          req.Scope,
++		PolicyVersion:  snapshot.PolicyVersion,
++		CatalogVersion: snapshot.CatalogVersion,
++		CorrelationID:  req.CorrelationID,
++	}
++}
++
++func (p *Provider) denyDecision(correlationID string, subject *SubjectContext, reason ReasonCode, detail string) *Decision {
++	return &Decision{
++		Allowed:       false,
++		ReasonCode:    reason,
++		CorrelationID: correlationID,
++	}
++}
++
++// denyWithAudit denies and writes audit. If audit write fails, returns
++// AUDIT_UNAVAILABLE (fail-close).
++func (p *Provider) denyWithAudit(correlationID string, subject *SubjectContext, mapping *EntryMapping, reason ReasonCode, detail string) (*Decision, error) {
++	decision := p.denyDecision(correlationID, subject, reason, detail)
++
++	if p.auditSink != nil {
++		event := &AuditEvent{
++			EventID:       generateEventID(),
++			EventType:     AuditEventAuthorization,
++			Timestamp:     time.Now(),
++			CorrelationID: correlationID,
++			ReasonCode:    string(reason),
++			Decision:      "deny",
++		}
++		if reason == ReasonEntryNotFound {
++			event.MatchedRuleID = "constraint.unknown-entry"
++		}
++		if subject != nil {
++			event.SubjectID = subject.SubjectID
++			event.SessionID = subject.SessionID
++			event.IdentitySource = string(subject.IdentitySource)
++			event.EntryType = string(subject.EntryType)
++		}
++		if mapping != nil {
++			event.EntryID = mapping.EntryID
++		}
++		if err := p.auditSink.Write(event); err != nil {
++			return p.denyDecision(correlationID, subject, ReasonAuditUnavailable, "audit write failed"), nil
++		}
++	}
++
++	return decision, nil
++}
++
++func (p *Provider) writeAuditEvent(req *AuthorizationRequest, mapping *EntryMapping, capID CapabilityID, decision *Decision, policy *SubjectPolicy) error {
++	if p.auditSink == nil {
++		return fmt.Errorf("audit sink is nil")
++	}
++
++	event := &AuditEvent{
++		EventID:          generateEventID(),
++		EventType:        AuditEventAuthorization,
++		Timestamp:        time.Now(),
++		SubjectID:        req.Subject.SubjectID,
++		IdentitySource:   string(req.Subject.IdentitySource),
++		EntryType:        string(req.EntryType),
++		EntryID:          mapping.EntryID,
++		SessionID:        req.Subject.SessionID,
++		CorrelationID:    req.CorrelationID,
++		CapabilityIDs:    []string{string(capID)},
++		ScopeDigest:      digestString(req.Scope),
++		PolicyVersion:    decision.PolicyVersion,
++		EffectiveRoleIDs: roleIDsToStrings(policy.RoleIDs),
++		MatchedRuleID:    decision.MatchedRuleID,
++		Decision:         boolToDecision(decision.Allowed),
++		ReasonCode:       string(decision.ReasonCode),
++	}
++
++	return p.auditSink.Write(event)
++}
++
++func (p *Provider) issueEvidence(req *AuthorizationRequest, mapping *EntryMapping, snapshot *PolicySnapshot) (*Evidence, error) {
++	now := time.Now()
++	e := &Evidence{
++		EvidenceID:    generateEvidenceID(),
++		SubjectID:     req.Subject.SubjectID,
++		CallerID:      req.CallerID,
++		EntryID:       mapping.EntryID,
++		CapabilityIDs: capabilityIDsToStrings(mapping.CapabilityIDs),
++		ScopeDigest:   digestString(req.Scope),
++		RequestDigest: req.RequestDigest,
++		PolicyVersion: snapshot.PolicyVersion,
++		IssuedAt:      now,
++		ExpiresAt:     now.Add(evidenceTTL),
++		CorrelationID: req.CorrelationID,
++	}
++
++	p.signer.Sign(e)
++	return e, nil
++}
++
++// PublishSnapshot atomically publishes a new policy snapshot. Returns error if snapshot is nil.
++func (p *Provider) PublishSnapshot(snapshot *PolicySnapshot) error {
++	return p.snapshots.Publish(snapshot)
++}
++
++// GetActiveSnapshot returns the current active snapshot.
++func (p *Provider) GetActiveSnapshot() *PolicySnapshot {
++	return p.snapshots.GetActive()
++}
++
++// VerifyEvidence validates evidence integrity, context match, and confirms the
++// evidence policy version is still the active version. Any mismatch, expiry,
++// or stale version is rejected (EVIDENCE_INVALID / POLICY_VERSION_MISMATCH).
++func (p *Provider) VerifyEvidence(e *Evidence, subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion string) error {
++	if err := p.signer.Verify(e); err != nil {
++		return fmt.Errorf("evidence verification failed: %w", err)
++	}
++	if err := e.Validate(subjectID, callerID, entryID, scopeDigest, requestDigest, policyVersion); err != nil {
++		return fmt.Errorf("evidence validation failed: %w", err)
++	}
++	active := p.snapshots.GetActive()
++	if active == nil {
++		return fmt.Errorf("evidence cannot be validated: no active policy snapshot")
++	}
++	if e.PolicyVersion != active.PolicyVersion {
++		return fmt.Errorf("evidence policy version %s is not the active version %s",
++			e.PolicyVersion, active.PolicyVersion)
++	}
++	return nil
++}
++
++// ComputeEffectivePermissions computes the self-effective permissions for a subject.
++// This implements the authorization.self-effective-permission.read capability.
++func (p *Provider) ComputeEffectivePermissions(subjectID string) ([]EffectivePermission, error) {
++	snapshot := p.snapshots.GetActive()
++	if snapshot == nil {
++		return nil, fmt.Errorf("no active policy snapshot")
++	}
++
++	policy, err := p.resolveSubjectPolicy(snapshot, subjectID)
++	if err != nil {
++		return nil, err
++	}
++	if policy == nil {
++		return nil, fmt.Errorf("subject policy not found for %s", subjectID)
++	}
++
++	roleAllow := p.unionRoleAllow(snapshot, policy.RoleIDs)
++	perms := make([]EffectivePermission, 0, len(p.catalog.Capabilities))
++
++	for _, capID := range p.catalog.AllCapabilityIDs() {
++		perm := EffectivePermission{
++			CapabilityID: string(capID),
++		}
++
++		if snapshot.MandatoryIndex[capID] {
++			perm.Effect = "allow"
++			perm.SourceType = "system-mandatory"
++			perms = append(perms, perm)
++			continue
++		}
++
++		if effect, ok := policy.Overrides[capID]; ok && effect == EffectDeny {
++			perm.Effect = "deny"
++			perm.SourceType = "user-deny"
++			perms = append(perms, perm)
++			continue
++		}
++
++		if snapshot.ProtectedIndex[capID] {
++			// Protected capabilities are granted by role templates only;
++			// a user allow override never grants them.
++			if p.protectedRoleQualification(policy, capID) {
++				perm.Effect = "allow"
++				perm.SourceType = "role"
++			} else {
++				perm.Effect = "deny"
++				perm.SourceType = "system-constraint"
++			}
++			perms = append(perms, perm)
++			continue
++		}
++
++		if effect, ok := policy.Overrides[capID]; ok && effect == EffectAllow {
++			perm.Effect = "allow"
++			perm.SourceType = "user-allow"
++			perms = append(perms, perm)
++			continue
++		}
++
++		if roleAllow[capID] {
++			perm.Effect = "allow"
++			perm.SourceType = "role"
++			perms = append(perms, perm)
++			continue
++		}
++
++		perm.Effect = "deny"
++		perm.SourceType = "default"
++		perms = append(perms, perm)
++	}
++
++	return perms, nil
++}
++
++// EffectivePermission represents a single effective permission entry.
++type EffectivePermission struct {
++	CapabilityID string `json:"capability_id"`
++	Effect       string `json:"effect"`
++	SourceType   string `json:"source_type"`
++}
++
++// Helpers
++
++func capabilityIDsToStrings(ids []CapabilityID) []string {
++	result := make([]string, len(ids))
++	for i, id := range ids {
++		result[i] = string(id)
++	}
++	return result
++}
++
++func roleIDsToStrings(ids []RoleID) []string {
++	result := make([]string, len(ids))
++	for i, id := range ids {
++		result[i] = string(id)
++	}
++	return result
++}
++
++func boolToDecision(allowed bool) string {
++	if allowed {
++		return "allow"
++	}
++	return "deny"
++}
++
++func digestString(s string) string {
++	h := sha256.Sum256([]byte(s))
++	return fmt.Sprintf("%x", h[:8])
++}
++
++var evidenceCounter atomic.Uint64
++
++func generateEvidenceID() string {
++	n := evidenceCounter.Add(1)
++	return fmt.Sprintf("ev-%d-%d", time.Now().UnixNano(), n)
++}
++
++var eventCounter atomic.Uint64
++
++func generateEventID() string {
++	n := eventCounter.Add(1)
++	return fmt.Sprintf("evt-%d-%d", time.Now().UnixNano(), n)
++}
+diff --git a/translib/authorization/roles.go b/translib/authorization/roles.go
+new file mode 100644
+index 0000000..4648ee1
+--- /dev/null
++++ b/translib/authorization/roles.go
+@@ -0,0 +1,119 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++// RoleID represents a built-in role identifier.
++type RoleID string
++
++const (
++	RoleAdmin    RoleID = "builtin:admin"
++	RoleNetAdmin RoleID = "builtin:netadmin"
++	RoleSecAdmin RoleID = "builtin:secadmin"
++	RoleOperator RoleID = "builtin:operator"
++)
++
++// RoleTemplate defines the capability baseline for a role.
++type RoleTemplate struct {
++	RoleID      RoleID
++	AllowedCaps map[CapabilityID]bool
++	Description string
++}
++
++// RoleCatalog holds the read-only role template catalog.
++type RoleCatalog struct {
++	Roles   map[RoleID]*RoleTemplate
++	Version string
++}
++
++// NewRoleCatalog creates the P0 role catalog with 4 built-in roles.
++func NewRoleCatalog() *RoleCatalog {
++	roles := make(map[RoleID]*RoleTemplate)
++
++	roles[RoleAdmin] = &RoleTemplate{
++		RoleID: RoleAdmin,
++		AllowedCaps: map[CapabilityID]bool{
++			CapabilitySystemStatusRead:             true,
++			CapabilityInterfaceStatusRead:          true,
++			CapabilityInterfaceAdminStateWrite:     true,
++			CapabilityDiagnosticsPingExecute:       true,
++			CapabilityAuthorizationManageWrite:     true,
++			CapabilityManagementAccessChannelWrite: true,
++			CapabilityAuditQueryRead:               true,
++			CapabilityDiagnosticsOSShellExecute:    true,
++		},
++		Description: "Full P0 management capabilities and controlled Bash",
++	}
++
++	roles[RoleNetAdmin] = &RoleTemplate{
++		RoleID: RoleNetAdmin,
++		AllowedCaps: map[CapabilityID]bool{
++			CapabilitySystemStatusRead:         true,
++			CapabilityInterfaceStatusRead:      true,
++			CapabilityInterfaceAdminStateWrite: true,
++			CapabilityDiagnosticsPingExecute:   true,
++		},
++		Description: "Network status, interface admin state, and ping",
++	}
++
++	roles[RoleSecAdmin] = &RoleTemplate{
++		RoleID: RoleSecAdmin,
++		AllowedCaps: map[CapabilityID]bool{
++			CapabilitySystemStatusRead:             true,
++			CapabilityInterfaceStatusRead:          true,
++			CapabilityManagementAccessChannelWrite: true,
++			CapabilityAuditQueryRead:               true,
++		},
++		Description: "Status view, channel policy, and audit query",
++	}
++
++	roles[RoleOperator] = &RoleTemplate{
++		RoleID: RoleOperator,
++		AllowedCaps: map[CapabilityID]bool{
++			CapabilitySystemStatusRead:    true,
++			CapabilityInterfaceStatusRead: true,
++		},
++		Description: "Minimal read-only system and interface status",
++	}
++
++	return &RoleCatalog{
++		Roles:   roles,
++		Version: "p0-v1",
++	}
++}
++
++// GetRole retrieves a role template by ID.
++func (c *RoleCatalog) GetRole(id RoleID) (*RoleTemplate, bool) {
++	role, ok := c.Roles[id]
++	return role, ok
++}
++
++// IsBuiltinRole returns true if the role ID is one of the four built-in roles.
++func IsBuiltinRole(id RoleID) bool {
++	switch id {
++	case RoleAdmin, RoleNetAdmin, RoleSecAdmin, RoleOperator:
++		return true
++	}
++	return false
++}
++
++// AllRoleIDs returns all built-in role IDs.
++func AllRoleIDs() []RoleID {
++	return []RoleID{RoleAdmin, RoleNetAdmin, RoleSecAdmin, RoleOperator}
++}
+diff --git a/translib/authorization/snapshot.go b/translib/authorization/snapshot.go
+new file mode 100644
+index 0000000..45d2f60
+--- /dev/null
++++ b/translib/authorization/snapshot.go
+@@ -0,0 +1,422 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++import (
++	"crypto/sha256"
++	"fmt"
++	"hash"
++	"io"
++	"sort"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++// UserOverride represents a per-subject capability override.
++type UserOverride struct {
++	CapabilityID CapabilityID
++	Effect       Effect
++}
++
++// SubjectPolicy represents the policy for a subject.
++type SubjectPolicy struct {
++	SubjectID string
++	RoleIDs   []RoleID
++	Overrides map[CapabilityID]Effect
++	Console   Effect
++	SSHCLI    Effect
++}
++
++// PolicySnapshot is an immutable compiled policy state. All maps and slices
++// are deep-copied at compile time; callers must treat the snapshot as
++// read-only. Concurrent requests only ever observe a complete old or a
++// complete new snapshot.
++type PolicySnapshot struct {
++	PolicyVersion   string
++	CatalogVersion  string
++	GeneratedAt     time.Time
++	Subjects        map[string]*SubjectPolicy
++	RoleIndex       map[RoleID]map[CapabilityID]bool
++	EntryIndex      map[string]*EntryMapping
++	SelectorIndex   map[EntryType]map[string]*EntryMapping
++	ProtectedIndex  map[CapabilityID]bool
++	MandatoryIndex  map[CapabilityID]bool
++	ConstraintIndex map[string]bool
++	ContentDigest   string
++}
++
++// SnapshotManager manages atomic snapshot switching.
++type SnapshotManager struct {
++	active   atomic.Value
++	mu       sync.RWMutex
++	previous *PolicySnapshot
++}
++
++// NewSnapshotManager creates a new snapshot manager.
++func NewSnapshotManager() *SnapshotManager {
++	return &SnapshotManager{}
++}
++
++// GetActive returns the current active snapshot.
++func (m *SnapshotManager) GetActive() *PolicySnapshot {
++	v := m.active.Load()
++	if v == nil {
++		return nil
++	}
++	return v.(*PolicySnapshot)
++}
++
++// Publish atomically switches to a new snapshot. Returns error if snapshot is nil.
++func (m *SnapshotManager) Publish(snapshot *PolicySnapshot) error {
++	if snapshot == nil {
++		return fmt.Errorf("cannot publish nil snapshot")
++	}
++	m.mu.Lock()
++	defer m.mu.Unlock()
++
++	old := m.active.Load()
++	if old != nil {
++		m.previous = old.(*PolicySnapshot)
++	}
++	m.active.Store(snapshot)
++	return nil
++}
++
++// GetPrevious returns the previous validated snapshot for rollback.
++func (m *SnapshotManager) GetPrevious() *PolicySnapshot {
++	m.mu.RLock()
++	defer m.mu.RUnlock()
++	return m.previous
++}
++
++// CompileSnapshot compiles a new immutable snapshot from the desired state.
++// The input subjects map and all catalog structures are deep-copied, so later
++// mutation of the inputs cannot affect the compiled snapshot.
++func CompileSnapshot(
++	catalog *Catalog,
++	roleCatalog *RoleCatalog,
++	entryCatalog *EntryMappingCatalog,
++	ruleCatalog *SystemRuleCatalog,
++	subjects map[string]*SubjectPolicy,
++) (*PolicySnapshot, error) {
++
++	if catalog == nil || roleCatalog == nil || entryCatalog == nil || ruleCatalog == nil {
++		return nil, fmt.Errorf("all catalogs must be non-nil")
++	}
++
++	if err := validateSubjects(subjects, catalog, roleCatalog, ruleCatalog); err != nil {
++		return nil, fmt.Errorf("validation failed: %w", err)
++	}
++
++	subjectsCopy := deepCopySubjects(subjects)
++	roleIndex := buildRoleIndex(roleCatalog)
++	entryIndex, selectorIndex := buildEntryIndexes(entryCatalog)
++	protectedIndex := buildProtectedIndex(ruleCatalog)
++	mandatoryIndex := buildMandatoryIndex(ruleCatalog)
++	constraintIndex := buildConstraintIndex(ruleCatalog)
++
++	version := generateVersion(subjectsCopy, roleIndex, entryIndex)
++
++	return &PolicySnapshot{
++		PolicyVersion:   version,
++		CatalogVersion:  catalog.Version,
++		GeneratedAt:     time.Now(),
++		Subjects:        subjectsCopy,
++		RoleIndex:       roleIndex,
++		EntryIndex:      entryIndex,
++		SelectorIndex:   selectorIndex,
++		ProtectedIndex:  protectedIndex,
++		MandatoryIndex:  mandatoryIndex,
++		ConstraintIndex: constraintIndex,
++		ContentDigest:   computeDigest(subjectsCopy, roleIndex, entryIndex),
++	}, nil
++}
++
++// isLocalSubjectID reports whether the ID has the P0 local/default form
++// local|default|<username> with a non-empty username component.
++func isLocalSubjectID(subjectID string) bool {
++	const prefix = "local|default|"
++	return strings.HasPrefix(subjectID, prefix) && len(subjectID) > len(prefix)
++}
++
++func validateSubjects(subjects map[string]*SubjectPolicy, catalog *Catalog, roleCatalog *RoleCatalog, ruleCatalog *SystemRuleCatalog) error {
++	for subjectID, policy := range subjects {
++		if !isLocalSubjectID(subjectID) {
++			return fmt.Errorf("subject ID %q is not in local|default|<username> format", subjectID)
++		}
++		if policy == nil {
++			return fmt.Errorf("subject %s has nil policy", subjectID)
++		}
++		if policy.SubjectID != subjectID {
++			return fmt.Errorf("subject ID mismatch: %s vs %s", subjectID, policy.SubjectID)
++		}
++
++		// A managed subject must bind at least one builtin role; a zero-role
++		// subject cannot be established by user allow overrides alone.
++		if len(policy.RoleIDs) == 0 {
++			return fmt.Errorf("subject %s must bind at least one builtin role", subjectID)
++		}
++
++		for _, roleID := range policy.RoleIDs {
++			if !IsBuiltinRole(roleID) {
++				return fmt.Errorf("subject %s has non-builtin role %s", subjectID, roleID)
++			}
++			if _, ok := roleCatalog.GetRole(roleID); !ok {
++				return fmt.Errorf("subject %s references unknown role %s", subjectID, roleID)
++			}
++		}
++
++		for capID, effect := range policy.Overrides {
++			if _, ok := catalog.GetCapability(capID); !ok {
++				return fmt.Errorf("subject %s override references unknown capability %s", subjectID, capID)
++			}
++
++			if effect == EffectAllow && ruleCatalog.IsProtected(capID) {
++				return fmt.Errorf("subject %s cannot allow protected capability %s", subjectID, capID)
++			}
++		}
++
++		if policy.Console != EffectAllow && policy.Console != EffectDeny {
++			return fmt.Errorf("subject %s console channel must be allow or deny", subjectID)
++		}
++		if policy.SSHCLI != EffectAllow && policy.SSHCLI != EffectDeny {
++			return fmt.Errorf("subject %s ssh-cli channel must be allow or deny", subjectID)
++		}
++	}
++
++	return nil
++}
++
++func deepCopySubjects(subjects map[string]*SubjectPolicy) map[string]*SubjectPolicy {
++	out := make(map[string]*SubjectPolicy, len(subjects))
++	for id, sp := range subjects {
++		if sp == nil {
++			continue
++		}
++		c := *sp
++		c.RoleIDs = append([]RoleID(nil), sp.RoleIDs...)
++		overrides := make(map[CapabilityID]Effect, len(sp.Overrides))
++		for capID, effect := range sp.Overrides {
++			overrides[capID] = effect
++		}
++		c.Overrides = overrides
++		out[id] = &c
++	}
++	return out
++}
++
++func copyEntryMapping(em *EntryMapping) *EntryMapping {
++	if em == nil {
++		return nil
++	}
++	c := *em
++	c.AllowedFields = append([]string(nil), em.AllowedFields...)
++	c.CapabilityIDs = append([]CapabilityID(nil), em.CapabilityIDs...)
++	return &c
++}
++
++func buildRoleIndex(roleCatalog *RoleCatalog) map[RoleID]map[CapabilityID]bool {
++	index := make(map[RoleID]map[CapabilityID]bool)
++	for roleID, template := range roleCatalog.Roles {
++		if template == nil {
++			continue
++		}
++		caps := make(map[CapabilityID]bool, len(template.AllowedCaps))
++		for capID, allowed := range template.AllowedCaps {
++			caps[capID] = allowed
++		}
++		index[roleID] = caps
++	}
++	return index
++}
++
++func buildEntryIndexes(entryCatalog *EntryMappingCatalog) (map[string]*EntryMapping, map[EntryType]map[string]*EntryMapping) {
++	byID := make(map[string]*EntryMapping, len(entryCatalog.Entries))
++	bySelector := make(map[EntryType]map[string]*EntryMapping)
++	for entryID, em := range entryCatalog.Entries {
++		c := copyEntryMapping(em)
++		if c == nil {
++			continue
++		}
++		byID[entryID] = c
++		m, ok := bySelector[c.EntryType]
++		if !ok {
++			m = make(map[string]*EntryMapping)
++			bySelector[c.EntryType] = m
++		}
++		m[c.Selector] = c
++	}
++	return byID, bySelector
++}
++
++func buildProtectedIndex(ruleCatalog *SystemRuleCatalog) map[CapabilityID]bool {
++	index := make(map[CapabilityID]bool)
++	for capID := range ruleCatalog.ProtectedRules {
++		index[capID] = true
++	}
++	return index
++}
++
++func buildMandatoryIndex(ruleCatalog *SystemRuleCatalog) map[CapabilityID]bool {
++	index := make(map[CapabilityID]bool)
++	for capID := range ruleCatalog.MandatoryRules {
++		index[capID] = true
++	}
++	return index
++}
++
++func buildConstraintIndex(ruleCatalog *SystemRuleCatalog) map[string]bool {
++	index := make(map[string]bool)
++	for ruleID := range ruleCatalog.ConstraintRules {
++		index[ruleID] = true
++	}
++	return index
++}
++
++// Canonical serialization helpers. Keys are sorted before hashing so the
++// digest is deterministic regardless of Go map iteration order, and identical
++// content produces identical digests in every process.
++
++func writeField(h hash.Hash, s string) {
++	io.WriteString(h, s)
++	h.Write([]byte{0})
++}
++
++func writeSubjectsCanonical(h hash.Hash, subjects map[string]*SubjectPolicy) {
++	ids := make([]string, 0, len(subjects))
++	for id := range subjects {
++		ids = append(ids, id)
++	}
++	sort.Strings(ids)
++
++	for _, id := range ids {
++		sp := subjects[id]
++		writeField(h, "subject")
++		writeField(h, id)
++		if sp == nil {
++			writeField(h, "nil")
++			continue
++		}
++
++		roles := make([]string, 0, len(sp.RoleIDs))
++		for _, r := range sp.RoleIDs {
++			roles = append(roles, string(r))
++		}
++		sort.Strings(roles)
++		for _, r := range roles {
++			writeField(h, "role")
++			writeField(h, r)
++		}
++
++		caps := make([]string, 0, len(sp.Overrides))
++		for capID := range sp.Overrides {
++			caps = append(caps, string(capID))
++		}
++		sort.Strings(caps)
++		for _, c := range caps {
++			writeField(h, "override")
++			writeField(h, c)
++			writeField(h, string(sp.Overrides[CapabilityID(c)]))
++		}
++
++		writeField(h, "console")
++		writeField(h, string(sp.Console))
++		writeField(h, "ssh-cli")
++		writeField(h, string(sp.SSHCLI))
++	}
++}
++
++func writeRoleIndexCanonical(h hash.Hash, roleIndex map[RoleID]map[CapabilityID]bool) {
++	roles := make([]string, 0, len(roleIndex))
++	for roleID := range roleIndex {
++		roles = append(roles, string(roleID))
++	}
++	sort.Strings(roles)
++
++	for _, r := range roles {
++		writeField(h, "role-index")
++		writeField(h, r)
++		caps := make([]string, 0, len(roleIndex[RoleID(r)]))
++		for capID, allowed := range roleIndex[RoleID(r)] {
++			if allowed {
++				caps = append(caps, string(capID))
++			}
++		}
++		sort.Strings(caps)
++		for _, c := range caps {
++			writeField(h, c)
++		}
++	}
++}
++
++func writeEntryIndexCanonical(h hash.Hash, entryIndex map[string]*EntryMapping) {
++	ids := make([]string, 0, len(entryIndex))
++	for id := range entryIndex {
++		ids = append(ids, id)
++	}
++	sort.Strings(ids)
++
++	for _, id := range ids {
++		em := entryIndex[id]
++		writeField(h, "entry")
++		writeField(h, id)
++		if em == nil {
++			writeField(h, "nil")
++			continue
++		}
++		writeField(h, string(em.EntryType))
++		writeField(h, em.Selector)
++		writeField(h, em.ProtocolOp)
++
++		fields := append([]string(nil), em.AllowedFields...)
++		sort.Strings(fields)
++		for _, f := range fields {
++			writeField(h, f)
++		}
++
++		caps := make([]string, 0, len(em.CapabilityIDs))
++		for _, c := range em.CapabilityIDs {
++			caps = append(caps, string(c))
++		}
++		sort.Strings(caps)
++		for _, c := range caps {
++			writeField(h, c)
++		}
++	}
++}
++
++// generateVersion derives the policy version from the canonical content only.
++// The version is a content digest: identical policy content yields the same
++// version in every process, so versions are comparable across processes.
++func generateVersion(subjects map[string]*SubjectPolicy, roleIndex map[RoleID]map[CapabilityID]bool, entryIndex map[string]*EntryMapping) string {
++	h := sha256.New()
++	writeSubjectsCanonical(h, subjects)
++	writeRoleIndexCanonical(h, roleIndex)
++	writeEntryIndexCanonical(h, entryIndex)
++	return fmt.Sprintf("v%x", h.Sum(nil)[:8])
++}
++
++func computeDigest(subjects map[string]*SubjectPolicy, roleIndex map[RoleID]map[CapabilityID]bool, entryIndex map[string]*EntryMapping) string {
++	h := sha256.New()
++	writeSubjectsCanonical(h, subjects)
++	writeRoleIndexCanonical(h, roleIndex)
++	writeEntryIndexCanonical(h, entryIndex)
++	return fmt.Sprintf("%x", h.Sum(nil))
++}
+diff --git a/translib/authorization/subject.go b/translib/authorization/subject.go
+new file mode 100644
+index 0000000..fd3f388
+--- /dev/null
++++ b/translib/authorization/subject.go
+@@ -0,0 +1,118 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++import (
++	"fmt"
++	"strings"
++	"time"
++)
++
++// SubjectContext represents a trusted authenticated subject with session context.
++// It is generated by trusted login/authentication adapters and must not be
++// self-reported by callers.
++type SubjectContext struct {
++	SubjectID            string
++	IdentitySource       IdentitySource
++	Realm                string
++	Username             string
++	LocalUID             int
++	LocalGID             int
++	AuthenticationMethod string
++	SessionID            string
++	CorrelationID        string
++	EntryType            EntryType
++	SourceAddress        string
++	PAMService           string
++	TTY                  string
++	ConsoleTrust         ConsoleTrust
++	AuthenticatedAt      time.Time
++	Issuer               string
++}
++
++// Validate checks if the SubjectContext is well-formed and trusted.
++func (sc *SubjectContext) Validate() error {
++	if sc == nil {
++		return fmt.Errorf("subject context is nil")
++	}
++
++	if sc.SubjectID == "" {
++		return fmt.Errorf("subject_id is required")
++	}
++
++	if !strings.HasPrefix(sc.SubjectID, "local|default|") {
++		return fmt.Errorf("subject_id must have format local|default|<username>")
++	}
++
++	username := strings.TrimPrefix(sc.SubjectID, "local|default|")
++	if username == "" {
++		return fmt.Errorf("subject_id username component is empty")
++	}
++
++	if sc.IdentitySource != IdentitySourceLocal {
++		return fmt.Errorf("identity_source must be 'local' in P0")
++	}
++
++	if sc.Realm == "" {
++		return fmt.Errorf("realm is required")
++	}
++
++	if sc.Username == "" {
++		return fmt.Errorf("username is required")
++	}
++
++	if sc.SessionID == "" {
++		return fmt.Errorf("session_id is required")
++	}
++
++	if sc.CorrelationID == "" {
++		return fmt.Errorf("correlation_id is required")
++	}
++
++	if sc.Issuer == "" {
++		return fmt.Errorf("issuer is required")
++	}
++
++	if sc.AuthenticatedAt.IsZero() {
++		return fmt.Errorf("authenticated_at is required")
++	}
++
++	if sc.ConsoleTrust != ConsoleTrustTrustedSerial && sc.ConsoleTrust != ConsoleTrustNotConsole {
++		return fmt.Errorf("console_trust must be 'trusted-serial' or 'not-console'")
++	}
++
++	switch sc.EntryType {
++	case EntryTypeKlish, EntryTypeRESTCONF, EntryTypeGNMI:
++	default:
++		return fmt.Errorf("entry_type must be one of klish, restconf, gnmi")
++	}
++
++	return nil
++}
++
++// ExtractUsername extracts the username from the subject ID.
++func (sc *SubjectContext) ExtractUsername() string {
++	return strings.TrimPrefix(sc.SubjectID, "local|default|")
++}
++
++// IsConsoleSession returns true if this is a trusted console session.
++func (sc *SubjectContext) IsConsoleSession() bool {
++	return sc.ConsoleTrust == ConsoleTrustTrustedSerial
++}
+diff --git a/translib/authorization/system_rules.go b/translib/authorization/system_rules.go
+new file mode 100644
+index 0000000..109f530
+--- /dev/null
++++ b/translib/authorization/system_rules.go
+@@ -0,0 +1,124 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++// SystemRuleType represents the type of system rule.
++type SystemRuleType string
++
++const (
++	SystemRuleTypeProtected  SystemRuleType = "protected"
++	SystemRuleTypeMandatory  SystemRuleType = "mandatory"
++	SystemRuleTypeConstraint SystemRuleType = "constraint"
++)
++
++// SystemRule defines a system-level authorization rule.
++type SystemRule struct {
++	RuleID       string
++	RuleType     SystemRuleType
++	CapabilityID CapabilityID
++	Description  string
++}
++
++// SystemRuleCatalog holds the read-only system rule catalog.
++type SystemRuleCatalog struct {
++	ProtectedRules  map[CapabilityID]*SystemRule
++	MandatoryRules  map[CapabilityID]*SystemRule
++	ConstraintRules map[string]*SystemRule
++	Version         string
++}
++
++// NewSystemRuleCatalog creates the P0 system rule catalog.
++func NewSystemRuleCatalog() *SystemRuleCatalog {
++	protected := make(map[CapabilityID]*SystemRule)
++	mandatory := make(map[CapabilityID]*SystemRule)
++	constraints := make(map[string]*SystemRule)
++
++	protected[CapabilityAuthorizationManageWrite] = &SystemRule{
++		RuleID:       "protected.authorization-manage",
++		RuleType:     SystemRuleTypeProtected,
++		CapabilityID: CapabilityAuthorizationManageWrite,
++		Description:  "Only builtin:admin template; user allow ineffective",
++	}
++
++	protected[CapabilityManagementAccessChannelWrite] = &SystemRule{
++		RuleID:       "protected.channel-policy",
++		RuleType:     SystemRuleTypeProtected,
++		CapabilityID: CapabilityManagementAccessChannelWrite,
++		Description:  "Only admin/secadmin templates; user allow ineffective",
++	}
++
++	protected[CapabilityAuditQueryRead] = &SystemRule{
++		RuleID:       "protected.audit-query",
++		RuleType:     SystemRuleTypeProtected,
++		CapabilityID: CapabilityAuditQueryRead,
++		Description:  "Only admin/secadmin templates; user allow ineffective",
++	}
++
++	protected[CapabilityDiagnosticsOSShellExecute] = &SystemRule{
++		RuleID:       "protected.local-admin-bash",
++		RuleType:     SystemRuleTypeProtected,
++		CapabilityID: CapabilityDiagnosticsOSShellExecute,
++		Description:  "Must be local and continuously bound to builtin:admin; user allow ineffective",
++	}
++
++	mandatory[CapabilityAuthorizationSelfEffective] = &SystemRule{
++		RuleID:       "mandatory.self-effective",
++		RuleType:     SystemRuleTypeMandatory,
++		CapabilityID: CapabilityAuthorizationSelfEffective,
++		Description:  "Mandatory grant for all effective controlled subjects with at least one builtin role",
++	}
++
++	constraints["constraint.last-console-admin"] = &SystemRule{
++		RuleID:      "constraint.last-console-admin",
++		RuleType:    SystemRuleTypeConstraint,
++		Description: "Prevent destroying the last available Console local admin; bootstrap binding lower bound is irremovable",
++	}
++
++	constraints["constraint.unknown-entry"] = &SystemRule{
++		RuleID:      "constraint.unknown-entry",
++		RuleType:    SystemRuleTypeConstraint,
++		Description: "Unregistered command/path/method/field/scope defaults to deny",
++	}
++
++	return &SystemRuleCatalog{
++		ProtectedRules:  protected,
++		MandatoryRules:  mandatory,
++		ConstraintRules: constraints,
++		Version:         "p0-v1",
++	}
++}
++
++// IsProtected returns true if the capability has a protected rule.
++func (c *SystemRuleCatalog) IsProtected(capID CapabilityID) bool {
++	_, ok := c.ProtectedRules[capID]
++	return ok
++}
++
++// IsMandatory returns true if the capability has a mandatory grant rule.
++func (c *SystemRuleCatalog) IsMandatory(capID CapabilityID) bool {
++	_, ok := c.MandatoryRules[capID]
++	return ok
++}
++
++// GetConstraint returns a constraint rule by ID.
++func (c *SystemRuleCatalog) GetConstraint(ruleID string) (*SystemRule, bool) {
++	rule, ok := c.ConstraintRules[ruleID]
++	return rule, ok
++}
+diff --git a/translib/authorization/types.go b/translib/authorization/types.go
+new file mode 100644
+index 0000000..ddec37c
+--- /dev/null
++++ b/translib/authorization/types.go
+@@ -0,0 +1,115 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++/*
++Package authorization implements the P0 unified authorization core for SONiC.
++
++This package provides capability-based authorization with built-in roles,
++user overrides, policy snapshots, and fail-close semantics.
++*/
++package authorization
++
++// ReasonCode represents stable authorization decision reasons.
++type ReasonCode string
++
++const (
++	ReasonSubjectInvalid            ReasonCode = "SUBJECT_INVALID"
++	ReasonSubjectPolicyNotFound     ReasonCode = "SUBJECT_POLICY_NOT_FOUND"
++	ReasonChannelDenied             ReasonCode = "CHANNEL_DENIED"
++	ReasonEntryNotFound             ReasonCode = "ENTRY_NOT_FOUND"
++	ReasonCapabilityNotFound        ReasonCode = "CAPABILITY_NOT_FOUND"
++	ReasonNoEffectiveRole           ReasonCode = "NO_EFFECTIVE_ROLE"
++	ReasonUserDeny                  ReasonCode = "USER_DENY"
++	ReasonProtectedCapabilityDenied ReasonCode = "PROTECTED_CAPABILITY_DENIED"
++	ReasonSystemConstraintDenied    ReasonCode = "SYSTEM_CONSTRAINT_DENIED"
++	ReasonPolicyVersionMismatch     ReasonCode = "POLICY_VERSION_MISMATCH"
++	ReasonProviderUnavailable       ReasonCode = "PROVIDER_UNAVAILABLE"
++	ReasonAuditUnavailable          ReasonCode = "AUDIT_UNAVAILABLE"
++	ReasonEvidenceInvalid           ReasonCode = "EVIDENCE_INVALID"
++	ReasonBackendFailed             ReasonCode = "BACKEND_FAILED"
++	ReasonDefaultDeny               ReasonCode = "DEFAULT_DENY"
++)
++
++// Effect represents the authorization effect for a capability.
++type Effect string
++
++const (
++	EffectAllow Effect = "allow"
++	EffectDeny  Effect = "deny"
++)
++
++// EntryType represents the protocol entry type.
++type EntryType string
++
++const (
++	EntryTypeKlish    EntryType = "klish"
++	EntryTypeRESTCONF EntryType = "restconf"
++	EntryTypeGNMI     EntryType = "gnmi"
++)
++
++// IdentitySource represents the identity source type.
++type IdentitySource string
++
++const (
++	IdentitySourceLocal IdentitySource = "local"
++)
++
++// ConsoleTrust represents the console trust level.
++type ConsoleTrust string
++
++const (
++	ConsoleTrustTrustedSerial ConsoleTrust = "trusted-serial"
++	ConsoleTrustNotConsole    ConsoleTrust = "not-console"
++)
++
++// PermissionAction represents the action type for a capability.
++type PermissionAction string
++
++const (
++	PermissionActionRead    PermissionAction = "read"
++	PermissionActionWrite   PermissionAction = "write"
++	PermissionActionExecute PermissionAction = "execute"
++)
++
++// Decision represents the authorization decision result.
++type Decision struct {
++	Allowed        bool
++	ReasonCode     ReasonCode
++	CapabilityIDs  []string
++	Scope          string
++	PolicyVersion  string
++	CatalogVersion string
++	CorrelationID  string
++	MatchedRuleID  string
++	Evidence       *Evidence
++}
++
++// AuthorizationRequest represents an incoming authorization request.
++type AuthorizationRequest struct {
++	Subject         *SubjectContext
++	CallerID        string
++	EntryType       EntryType
++	EntryID         string
++	ProtocolOp      string
++	NormalizedPath  string
++	RequestedFields []string
++	Scope           string
++	RequestDigest   string
++	CorrelationID   string
++}
+-- 
+2.47.3
+
