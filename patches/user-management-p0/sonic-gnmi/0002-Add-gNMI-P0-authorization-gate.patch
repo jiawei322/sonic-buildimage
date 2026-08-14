@@ -1,7 +1,7 @@
 From 8314f7ca390b8c5610a921977a6b51acbbd87761 Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Thu, 13 Aug 2026 14:38:55 +0800
-Subject: [PATCH 2/2] Add gNMI P0 authorization gate
+Subject: [PATCH 2/3] Add gNMI P0 authorization gate
 
 ---
  common_utils/context.go             |   9 +-
@@ -2749,6 +2749,3 @@ index 02c5966..4a2db68 100644
  	if err != nil {
  		common_utils.IncCounter(common_utils.GNMI_SET_FAIL)
  	} else {
--- 
-2.47.3
-

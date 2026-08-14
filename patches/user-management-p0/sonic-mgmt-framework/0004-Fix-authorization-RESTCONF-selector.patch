@@ -1,0 +1,55 @@
+From ccf859f048d4be4cf7b2cde9ce1caa1def4ccc5f Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Fri, 14 Aug 2026 13:59:08 +0800
+Subject: [PATCH 4/4] Fix authorization RESTCONF selector
+
+---
+ rest/server/authz_normalize.go      | 2 +-
+ rest/server/authz_normalize_test.go | 8 ++++----
+ 2 files changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/rest/server/authz_normalize.go b/rest/server/authz_normalize.go
+index 9e14ac8..98d0451 100644
+--- a/rest/server/authz_normalize.go
++++ b/rest/server/authz_normalize.go
+@@ -85,7 +85,7 @@ var p0RESTCONFEntries = []restconfEntrySpec{
+ 	},
+ 	{
+ 		EntryID:          "restconf.authorization.self-effective",
+-		Selector:         "/sonic-authorization:authorization/state/self-effective-permissions",
++		Selector:         "/sonic-authorization:sonic-authorization/authorization/state/self-effective-permissions",
+ 		ProtocolOp:       "GET",
+ 		AllowedFields:    []string{"capability", "effect", "source-type"},
+ 		ScopeParserID:    "self-only",
+diff --git a/rest/server/authz_normalize_test.go b/rest/server/authz_normalize_test.go
+index d216b43..2be4109 100644
+--- a/rest/server/authz_normalize_test.go
++++ b/rest/server/authz_normalize_test.go
+@@ -257,11 +257,11 @@ func TestNormalizeRESTCONF_RejectNonBooleanAdminState(t *testing.T) {
+ }
+ 
+ func TestNormalizeRESTCONF_SelfEffectiveRejectsUsername(t *testing.T) {
+-	r := httptest.NewRequest("GET", "/restconf/data/sonic-authorization:authorization/state/self-effective-permissions?username=other", nil)
++	r := httptest.NewRequest("GET", "/restconf/data/sonic-authorization:sonic-authorization/authorization/state/self-effective-permissions?username=other", nil)
+ 	rc := &RequestContext{ID: "REST-test"}
+ 	args := &translibArgs{
+ 		method: "GET",
+-		path:   "/sonic-authorization:authorization/state/self-effective-permissions",
++		path:   "/sonic-authorization:sonic-authorization/authorization/state/self-effective-permissions",
+ 	}
+ 	_, err := normalizeRESTCONFRequest(r, rc, args)
+ 	if err == nil {
+@@ -271,11 +271,11 @@ func TestNormalizeRESTCONF_SelfEffectiveRejectsUsername(t *testing.T) {
+ }
+ 
+ func TestNormalizeRESTCONF_SelfEffectiveOK(t *testing.T) {
+-	r := httptest.NewRequest("GET", "/restconf/data/sonic-authorization:authorization/state/self-effective-permissions", nil)
++	r := httptest.NewRequest("GET", "/restconf/data/sonic-authorization:sonic-authorization/authorization/state/self-effective-permissions", nil)
+ 	rc := &RequestContext{ID: "REST-test"}
+ 	args := &translibArgs{
+ 		method: "GET",
+-		path:   "/sonic-authorization:authorization/state/self-effective-permissions",
++		path:   "/sonic-authorization:sonic-authorization/authorization/state/self-effective-permissions",
+ 	}
+ 	norm, err := normalizeRESTCONFRequest(r, rc, args)
+ 	if err != nil {

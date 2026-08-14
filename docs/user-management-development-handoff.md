@@ -154,9 +154,27 @@ representation decisions are still required:
   trusted account source is selected. Plain `user.Lookup` also does not prove
   shadow lock/expiry state.
 
-No `AUTHZ_*` YANG, CONFIG_DB loader, NSS implementation, or image mount was
-added while these choices remain open. The full evidence report is retained at
+The confirmed representation is now implemented in the local source tree:
+`AUTHZ_SUBJECT` stores `username` and `AUTHZ_OVERRIDE` stores
+`username|capability-id`; the loader reconstructs `local|default|<username>`.
+`sonic-authorization.yang` and its model tests are tracked under
+`src/sonic-yang-models`, and `sonic-mgmt-common/models/yang/sonic/import.mk`
+imports the model for translib/CVL. The loader uses a protected-account
+checker interface and rejects a missing checker; no container-side
+`os/user.Lookup` or fabricated host helper is used.
+
+`AUTHZ_META.desired_revision` remains optional management metadata and is not
+the active snapshot version. Production `DBTableReader` reads SUBJECT and
+OVERRIDE through the batched CONFIG_DB `GetConfig` path so the loader does not
+intentionally combine independent table reads; injected readers without the
+batch interface retain a test-compatible fallback. Empty tables are allowed
+for bootstrap-only startup, while bootstrap is still checked and enforced at
+runtime. The full evidence report is retained at
 `/tmp/grok-authz-policy-loader.md` while this host remains active.
+
+The API state selector was corrected to match the YANG tree:
+`/sonic-authorization:sonic-authorization/authorization/state/self-effective-permissions`
+in translib, RESTCONF, gNMI, and their focused test sources.
 
 ## Review history
 
@@ -210,6 +228,8 @@ or implementation evidence.
   its new focused test source.
 - Snapshot validation hardening passes `gofmt` and `git diff --check`, including
   its new focused test source.
+- CONFIG_DB authorization loader and YANG selector changes pass `gofmt` and
+  `git diff --check`; the patch manifest passes `sha256sum -c`.
 - No build, `go test`, `go vet`, Python test, image build, or device validation has been run.
 
 ## Open implementation work
@@ -217,7 +237,8 @@ or implementation evidence.
 Recommended order for fresh work packages:
 
 1. Wire the Klish IPC foundation to a trusted login launcher/session store, protected socket deployment, frozen command hooks, and typed executors.
-2. Read-only catalog/bootstrap image assets, container mounts, unified authorization YANG and CONFIG_DB policy loader.
+2. Read-only catalog/bootstrap image assets, container mounts, and the
+   policy transaction manager that invokes the new CONFIG_DB loader.
 3. Atomic policy transaction manager and local structured audit sink.
 4. Wire the constructed production Provider into RESTCONF and gNMI after its deployment sources exist.
 5. Remaining business backends, controlled Bash, trusted-Console recovery, and packaging integration.
@@ -253,6 +274,8 @@ branch `user-management-p0-codex` and pushed to the user's fork at
 
 External repository changes are also exported under `patches/user-management-p0/`, with exact `origin/202505` base commits and SHA-256 checksums in its manifest. This is the portable source of truth for the user's internal tree where these directories are not submodules. Regenerate and commit the relevant patch series whenever a nested repository HEAD changes; never include build output or generated intermediates in that patch commit.
 
-The current commit candidate is `sonic-mgmt-common` snapshot validation
-hardening plus its regenerated patch series and this handoff update. Preserve
+The current commit candidate adds the batched CONFIG_DB policy loader, unified
+authorization YANG/test fixtures, and corrected RESTCONF/gNMI/translib state
+selectors. Submodule commits are `6404342b`, `ccf859f0`, and `23d36380`; the
+patch series and manifest are regenerated from `origin/202505`. Preserve
 untracked `.qoder/`.

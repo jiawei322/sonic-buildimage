@@ -1,0 +1,45 @@
+From 23d36380afaa5cd96741ae5fab495232a2120250 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Fri, 14 Aug 2026 13:59:08 +0800
+Subject: [PATCH 3/3] Fix authorization gNMI selector
+
+---
+ gnmi_server/authz_normalize.go      | 2 +-
+ gnmi_server/authz_normalize_test.go | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/gnmi_server/authz_normalize.go b/gnmi_server/authz_normalize.go
+index 56b819d..0c9dcbf 100644
+--- a/gnmi_server/authz_normalize.go
++++ b/gnmi_server/authz_normalize.go
+@@ -82,7 +82,7 @@ var p0GNMIEntries = []gnmiEntrySpec{
+ 	},
+ 	{
+ 		EntryID:          "gnmi.authorization.self-effective",
+-		Selector:         "/sonic-authorization:authorization/state/self-effective-permissions",
++		Selector:         "/sonic-authorization:sonic-authorization/authorization/state/self-effective-permissions",
+ 		ProtocolOp:       "Get",
+ 		AllowedFields:    []string{"capability", "effect", "source-type"},
+ 		ScopeParserID:    "self-only",
+diff --git a/gnmi_server/authz_normalize_test.go b/gnmi_server/authz_normalize_test.go
+index 343acfa..e59c7a2 100644
+--- a/gnmi_server/authz_normalize_test.go
++++ b/gnmi_server/authz_normalize_test.go
+@@ -289,7 +289,7 @@ func TestNormalizeGNMIGet_RejectMixedFields(t *testing.T) {
+ 
+ func TestNormalizeGNMIGet_SelfEffective(t *testing.T) {
+ 	path := gnmiPath(
+-		gnmiElem("sonic-authorization:authorization"),
++		gnmiElem("sonic-authorization:sonic-authorization"),
+ 		gnmiElem("state"),
+ 		gnmiElem("self-effective-permissions"),
+ 	)
+@@ -304,7 +304,7 @@ func TestNormalizeGNMIGet_SelfEffective(t *testing.T) {
+ 
+ func TestNormalizeGNMIGet_SelfEffectiveRejectsUsername(t *testing.T) {
+ 	path := gnmiPath(
+-		gnmiElem("sonic-authorization:authorization"),
++		gnmiElem("sonic-authorization:sonic-authorization"),
+ 		gnmiElem("state"),
+ 		gnmiElem("self-effective-permissions", "username", "other"),
+ 	)

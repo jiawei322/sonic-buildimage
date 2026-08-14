@@ -1,7 +1,7 @@
 From c81c25450202427b05f4bb908d111e80c0c32b38 Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Fri, 14 Aug 2026 11:46:28 +0800
-Subject: [PATCH 3/3] Harden policy snapshot validation
+Subject: [PATCH 3/4] Harden policy snapshot validation
 
 ---
  translib/authorization/snapshot.go            |  25 ++++
@@ -193,6 +193,3 @@ index 0000000..ab01f0f
 +		t.Errorf("compiled catalog version = %q, want %q", snapshot.CatalogVersion, NewCatalog().Version)
 +	}
 +}
--- 
-2.47.3
-

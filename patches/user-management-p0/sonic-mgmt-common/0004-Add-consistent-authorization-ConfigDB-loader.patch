@@ -1,0 +1,995 @@
+From 6404342b58fb7ab142c5cf959fd53b51f1d8a10f Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Fri, 14 Aug 2026 13:59:07 +0800
+Subject: [PATCH 4/4] Add consistent authorization ConfigDB loader
+
+---
+ models/yang/sonic/import.mk                   |   3 +-
+ translib/authorization/configdb_source.go     | 517 ++++++++++++++++++
+ .../authorization/configdb_source_test.go     | 418 ++++++++++++++
+ translib/authorization/entry_mapping.go       |   4 +-
+ 4 files changed, 939 insertions(+), 3 deletions(-)
+ create mode 100644 translib/authorization/configdb_source.go
+ create mode 100644 translib/authorization/configdb_source_test.go
+
+diff --git a/models/yang/sonic/import.mk b/models/yang/sonic/import.mk
+index 20410c0..9f34988 100644
+--- a/models/yang/sonic/import.mk
++++ b/models/yang/sonic/import.mk
+@@ -11,4 +11,5 @@ SONICYANG_IMPORTS += sonic-port.yang
+ SONICYANG_IMPORTS += sonic-portchannel.yang
+ SONICYANG_IMPORTS += sonic-mclag.yang
+ SONICYANG_IMPORTS += sonic-types.yang
+-SONICYANG_IMPORTS += sonic-vrf.yang
+\ No newline at end of file
++SONICYANG_IMPORTS += sonic-vrf.yang
++SONICYANG_IMPORTS += sonic-authorization.yang
+diff --git a/translib/authorization/configdb_source.go b/translib/authorization/configdb_source.go
+new file mode 100644
+index 0000000..b588b7f
+--- /dev/null
++++ b/translib/authorization/configdb_source.go
+@@ -0,0 +1,517 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++import (
++	"fmt"
++	"strings"
++
++	"github.com/Azure/sonic-mgmt-common/translib/db"
++)
++
++const (
++	AuthzSubjectTableName  = "AUTHZ_SUBJECT"
++	AuthzOverrideTableName = "AUTHZ_OVERRIDE"
++
++	subjectIDPrefix = "local|default|"
++)
++
++// AuthzSubjectTableSpec is the translib/db view of AUTHZ_SUBJECT.
++// Physical key is a single username component (CompCt=1).
++func AuthzSubjectTableSpec() db.TableSpec {
++	return db.TableSpec{Name: AuthzSubjectTableName, CompCt: 1}
++}
++
++// AuthzOverrideTableSpec is the translib/db view of AUTHZ_OVERRIDE.
++// Physical key is username|capability-id (CompCt=2).
++func AuthzOverrideTableSpec() db.TableSpec {
++	return db.TableSpec{Name: AuthzOverrideTableName, CompCt: 2}
++}
++
++// TableRow is one CONFIG_DB row after GetTable key decoding.
++type TableRow struct {
++	Key    db.Key
++	Fields map[string]string
++}
++
++// TableReader is the injectable CONFIG_DB table surface. Production uses
++// DBTableReader. Tests inject a fake.
++type TableReader interface {
++	GetTable(ts *db.TableSpec) ([]TableRow, error)
++}
++
++// ConsistentTableReader is implemented by readers that can obtain all policy
++// tables from one CONFIG_DB read. LoadDesiredState prefers it so a snapshot
++// cannot combine rows from two different policy revisions.
++type ConsistentTableReader interface {
++	GetTables(specs []*db.TableSpec) (map[string][]TableRow, error)
++}
++
++// LocalAccountChecker verifies that a username is a usable local account.
++// Load/Publish calls it for every CONFIG_DB subject and the bootstrap
++// username. Implementations must not use os/user.Lookup inside this package;
++// the checker must resolve accounts through the protected host helper.
++type LocalAccountChecker interface {
++	AccountExists(username string) error
++}
++
++// snapshotPublisher is the PublishSnapshot surface used after compile.
++// *Provider implements it. Tests inject a fake to observe or fail publish.
++type snapshotPublisher interface {
++	PublishSnapshot(*PolicySnapshot) error
++}
++
++// DBTableReader adapts *db.DB.GetTable to TableReader.
++type DBTableReader struct {
++	DB *db.DB
++}
++
++// GetTable reads one table via translib/db and copies keys/fields out.
++func (r *DBTableReader) GetTable(ts *db.TableSpec) ([]TableRow, error) {
++	if r == nil || r.DB == nil {
++		return nil, fmt.Errorf("config db is unavailable")
++	}
++	if ts == nil {
++		return nil, fmt.Errorf("table spec is required")
++	}
++	table, err := r.DB.GetTable(ts)
++	if err != nil {
++		return nil, fmt.Errorf("read table %s: %w", ts.Name, err)
++	}
++	return readDBTable(ts, table)
++}
++
++// GetTables uses the translib CONFIG_DB snapshot read for all policy tables.
++// AUTHZ_META is intentionally not included: desired_revision is management
++// metadata, not the active policy version or a consistency token.
++func (r *DBTableReader) GetTables(specs []*db.TableSpec) (map[string][]TableRow, error) {
++	if r == nil || r.DB == nil {
++		return nil, fmt.Errorf("config db is unavailable")
++	}
++	if len(specs) == 0 {
++		return nil, fmt.Errorf("table specs are required")
++	}
++	tables, err := r.DB.GetConfig(specs, &db.GetConfigOptions{AllowWritable: true})
++	if err != nil {
++		return nil, fmt.Errorf("read config db tables: %w", err)
++	}
++	rows := make(map[string][]TableRow, len(specs))
++	for _, ts := range specs {
++		if ts == nil {
++			return nil, fmt.Errorf("table spec is required")
++		}
++		table, ok := tables[*ts]
++		if !ok {
++			// GetConfig omits tables with no rows. Treat that as an empty
++			// desired table so bootstrap-only policy remains valid.
++			rows[ts.Name] = nil
++			continue
++		}
++		decoded, err := readDBTable(ts, table)
++		if err != nil {
++			return nil, err
++		}
++		rows[ts.Name] = decoded
++	}
++	return rows, nil
++}
++
++func readDBTable(ts *db.TableSpec, table db.Table) ([]TableRow, error) {
++	keys, err := table.GetKeys()
++	if err != nil {
++		return nil, fmt.Errorf("list keys for table %s: %w", ts.Name, err)
++	}
++	rows := make([]TableRow, 0, len(keys))
++	for _, key := range keys {
++		value, err := table.GetEntry(key)
++		if err != nil {
++			return nil, fmt.Errorf("read %s key %v: %w", ts.Name, key.Comp, err)
++		}
++		fields := make(map[string]string, len(value.Field))
++		for k, v := range value.Field {
++			fields[k] = v
++		}
++		rows = append(rows, TableRow{Key: key.Copy(), Fields: fields})
++	}
++	return rows, nil
++}
++
++// ConfigDBPolicyLoader reads AUTHZ_* tables, validates the desired state,
++// and publishes a compiled snapshot. It never writes CONFIG_DB.
++type ConfigDBPolicyLoader struct {
++	Tables       TableReader
++	Checker      LocalAccountChecker
++	Bootstrap    *BootstrapBinding
++	Catalog      *Catalog
++	RoleCatalog  *RoleCatalog
++	EntryCatalog *EntryMappingCatalog
++	RuleCatalog  *SystemRuleCatalog
++	Publisher    snapshotPublisher
++}
++
++// NewConfigDBPolicyLoader binds a Provider's catalogs, publisher, and
++// bootstrap source to a table reader. Bootstrap load failure is returned
++// immediately; nothing is published.
++func NewConfigDBPolicyLoader(p *Provider, tables TableReader, checker LocalAccountChecker) (*ConfigDBPolicyLoader, error) {
++	if p == nil {
++		return nil, fmt.Errorf("provider is nil")
++	}
++	if tables == nil {
++		return nil, fmt.Errorf("config db table reader is required")
++	}
++	if checker == nil {
++		return nil, fmt.Errorf("local account checker is required")
++	}
++	if p.bootstrap == nil {
++		return nil, fmt.Errorf("%w: bootstrap source is required", ErrBootstrapUnavailable)
++	}
++	binding, err := p.bootstrap.Load()
++	if err != nil {
++		return nil, err
++	}
++	return &ConfigDBPolicyLoader{
++		Tables:       tables,
++		Checker:      checker,
++		Bootstrap:    binding,
++		Catalog:      p.catalog,
++		RoleCatalog:  p.roleCatalog,
++		EntryCatalog: p.entryCatalog,
++		RuleCatalog:  p.ruleCatalog,
++		Publisher:    p,
++	}, nil
++}
++
++// LoadDesiredState reads AUTHZ_SUBJECT and AUTHZ_OVERRIDE and returns the
++// logical SubjectPolicy map. It does not check local accounts, merge
++// bootstrap, compile, or publish.
++func (l *ConfigDBPolicyLoader) LoadDesiredState() (map[string]*SubjectPolicy, error) {
++	if l == nil || l.Tables == nil {
++		return nil, fmt.Errorf("config db table reader is required")
++	}
++	if l.Catalog == nil || l.RoleCatalog == nil {
++		return nil, fmt.Errorf("capability and role catalogs are required")
++	}
++
++	subjectSpec := AuthzSubjectTableSpec()
++	overrideSpec := AuthzOverrideTableSpec()
++
++	var subjectRows, overrideRows []TableRow
++	if consistent, ok := l.Tables.(ConsistentTableReader); ok {
++		rows, err := consistent.GetTables([]*db.TableSpec{&subjectSpec, &overrideSpec})
++		if err != nil {
++			return nil, err
++		}
++		subjectRows, ok = rows[AuthzSubjectTableName]
++		if !ok {
++			return nil, fmt.Errorf("read %s: table not returned", AuthzSubjectTableName)
++		}
++		overrideRows, ok = rows[AuthzOverrideTableName]
++		if !ok {
++			return nil, fmt.Errorf("read %s: table not returned", AuthzOverrideTableName)
++		}
++	} else {
++		var err error
++		subjectRows, err = l.Tables.GetTable(&subjectSpec)
++		if err != nil {
++			return nil, fmt.Errorf("read %s: %w", AuthzSubjectTableName, err)
++		}
++		overrideRows, err = l.Tables.GetTable(&overrideSpec)
++		if err != nil {
++			return nil, fmt.Errorf("read %s: %w", AuthzOverrideTableName, err)
++		}
++	}
++
++	subjects, usernames, err := l.parseSubjects(subjectRows)
++	if err != nil {
++		return nil, err
++	}
++	if err := l.applyOverrides(subjects, usernames, overrideRows); err != nil {
++		return nil, err
++	}
++	return subjects, nil
++}
++
++// LoadAndPublish reads, validates, compiles, and publishes. Compile or
++// validation failure does not call PublishSnapshot.
++func (l *ConfigDBPolicyLoader) LoadAndPublish() (*PolicySnapshot, error) {
++	if l == nil {
++		return nil, fmt.Errorf("policy loader is nil")
++	}
++	if l.Publisher == nil {
++		return nil, fmt.Errorf("snapshot publisher is required")
++	}
++	if l.Checker == nil {
++		return nil, fmt.Errorf("local account checker is required")
++	}
++	if l.Bootstrap == nil {
++		return nil, fmt.Errorf("bootstrap binding is required")
++	}
++	if l.Catalog == nil || l.RoleCatalog == nil || l.EntryCatalog == nil || l.RuleCatalog == nil {
++		return nil, fmt.Errorf("all catalogs must be non-nil")
++	}
++
++	subjects, err := l.LoadDesiredState()
++	if err != nil {
++		return nil, err
++	}
++	if err := l.checkLocalAccounts(subjects); err != nil {
++		return nil, err
++	}
++	if err := ValidateLastConsoleAdmin(subjects, l.Bootstrap); err != nil {
++		return nil, err
++	}
++
++	snapshot, err := CompileSnapshot(l.Catalog, l.RoleCatalog, l.EntryCatalog, l.RuleCatalog, subjects)
++	if err != nil {
++		return nil, err
++	}
++	if err := l.Publisher.PublishSnapshot(snapshot); err != nil {
++		return nil, fmt.Errorf("publish snapshot: %w", err)
++	}
++	return snapshot, nil
++}
++
++func (l *ConfigDBPolicyLoader) parseSubjects(rows []TableRow) (map[string]*SubjectPolicy, map[string]struct{}, error) {
++	subjects := make(map[string]*SubjectPolicy, len(rows))
++	usernames := make(map[string]struct{}, len(rows))
++	for _, row := range rows {
++		username, err := subjectUsername(row.Key)
++		if err != nil {
++			return nil, nil, err
++		}
++		if _, dup := usernames[username]; dup {
++			return nil, nil, fmt.Errorf("%s duplicate username %q", AuthzSubjectTableName, username)
++		}
++		policy, err := l.parseSubjectRow(username, row.Fields)
++		if err != nil {
++			return nil, nil, err
++		}
++		usernames[username] = struct{}{}
++		subjects[policy.SubjectID] = policy
++	}
++	return subjects, usernames, nil
++}
++
++func (l *ConfigDBPolicyLoader) parseSubjectRow(username string, fields map[string]string) (*SubjectPolicy, error) {
++	if err := rejectUnknownFields(AuthzSubjectTableName, username, fields, map[string]struct{}{
++		"role_ids":  {},
++		"role_ids@": {},
++		"console":   {},
++		"ssh_cli":   {},
++	}); err != nil {
++		return nil, err
++	}
++	if _, ok := fields["console"]; !ok {
++		return nil, fmt.Errorf("%s %q missing field console", AuthzSubjectTableName, username)
++	}
++	if _, ok := fields["ssh_cli"]; !ok {
++		return nil, fmt.Errorf("%s %q missing field ssh_cli", AuthzSubjectTableName, username)
++	}
++	_, hasRoles := fields["role_ids"]
++	_, hasRolesAt := fields["role_ids@"]
++	if hasRoles && hasRolesAt {
++		return nil, fmt.Errorf("%s %q has duplicate role_ids fields", AuthzSubjectTableName, username)
++	}
++	if !hasRoles && !hasRolesAt {
++		return nil, fmt.Errorf("%s %q missing field role_ids", AuthzSubjectTableName, username)
++	}
++
++	roles, err := parseRoleIDs(username, fields)
++	if err != nil {
++		return nil, err
++	}
++	if len(roles) == 0 {
++		return nil, fmt.Errorf("%s %q has empty role_ids", AuthzSubjectTableName, username)
++	}
++	seen := make(map[RoleID]struct{}, len(roles))
++	for _, roleID := range roles {
++		if !IsBuiltinRole(roleID) {
++			return nil, fmt.Errorf("%s %q has illegal role %s", AuthzSubjectTableName, username, roleID)
++		}
++		if _, ok := l.RoleCatalog.GetRole(roleID); !ok {
++			return nil, fmt.Errorf("%s %q references unknown role %s", AuthzSubjectTableName, username, roleID)
++		}
++		if _, dup := seen[roleID]; dup {
++			return nil, fmt.Errorf("%s %q has duplicate role %s", AuthzSubjectTableName, username, roleID)
++		}
++		seen[roleID] = struct{}{}
++	}
++
++	console, err := parseChannel(username, "console", fields["console"])
++	if err != nil {
++		return nil, err
++	}
++	sshCLI, err := parseChannel(username, "ssh_cli", fields["ssh_cli"])
++	if err != nil {
++		return nil, err
++	}
++
++	return &SubjectPolicy{
++		SubjectID: subjectIDFromUsername(username),
++		RoleIDs:   roles,
++		Overrides: make(map[CapabilityID]Effect),
++		Console:   console,
++		SSHCLI:    sshCLI,
++	}, nil
++}
++
++func (l *ConfigDBPolicyLoader) applyOverrides(subjects map[string]*SubjectPolicy, usernames map[string]struct{}, rows []TableRow) error {
++	seen := make(map[string]struct{}, len(rows))
++	for _, row := range rows {
++		username, capID, err := overrideKey(row.Key)
++		if err != nil {
++			return err
++		}
++		dupKey := username + "|" + string(capID)
++		if _, dup := seen[dupKey]; dup {
++			return fmt.Errorf("%s duplicate key %s", AuthzOverrideTableName, dupKey)
++		}
++		seen[dupKey] = struct{}{}
++
++		if _, ok := usernames[username]; !ok {
++			return fmt.Errorf("%s orphan override for username %q", AuthzOverrideTableName, username)
++		}
++		if _, ok := l.Catalog.GetCapability(capID); !ok {
++			return fmt.Errorf("%s %s references unknown capability %s", AuthzOverrideTableName, username, capID)
++		}
++		if err := rejectUnknownFields(AuthzOverrideTableName, dupKey, row.Fields, map[string]struct{}{"effect": {}}); err != nil {
++			return err
++		}
++		raw, ok := row.Fields["effect"]
++		if !ok {
++			return fmt.Errorf("%s %s missing field effect", AuthzOverrideTableName, dupKey)
++		}
++		effect, err := parseEffect(dupKey, raw)
++		if err != nil {
++			return err
++		}
++		subjectID := subjectIDFromUsername(username)
++		subjects[subjectID].Overrides[capID] = effect
++	}
++	return nil
++}
++
++func (l *ConfigDBPolicyLoader) checkLocalAccounts(subjects map[string]*SubjectPolicy) error {
++	checked := make(map[string]struct{}, len(subjects)+1)
++	check := func(username string) error {
++		if _, ok := checked[username]; ok {
++			return nil
++		}
++		checked[username] = struct{}{}
++		if err := l.Checker.AccountExists(username); err != nil {
++			return fmt.Errorf("local account %q: %w", username, err)
++		}
++		return nil
++	}
++	for _, policy := range subjects {
++		if err := check(usernameFromSubjectID(policy.SubjectID)); err != nil {
++			return err
++		}
++	}
++	if err := check(l.Bootstrap.Username); err != nil {
++		return err
++	}
++	return nil
++}
++
++func subjectUsername(key db.Key) (string, error) {
++	if len(key.Comp) != 1 {
++		return "", fmt.Errorf("%s bad key %v: want one username component", AuthzSubjectTableName, key.Comp)
++	}
++	username := key.Comp[0]
++	if err := validatePhysicalUsername(username); err != nil {
++		return "", fmt.Errorf("%s bad key %q: %w", AuthzSubjectTableName, username, err)
++	}
++	return username, nil
++}
++
++func overrideKey(key db.Key) (string, CapabilityID, error) {
++	if len(key.Comp) != 2 {
++		return "", "", fmt.Errorf("%s bad key %v: want username|capability-id", AuthzOverrideTableName, key.Comp)
++	}
++	username, capRaw := key.Comp[0], key.Comp[1]
++	if err := validatePhysicalUsername(username); err != nil {
++		return "", "", fmt.Errorf("%s bad key username %q: %w", AuthzOverrideTableName, username, err)
++	}
++	if capRaw == "" || strings.Contains(capRaw, "|") || capRaw != strings.TrimSpace(capRaw) {
++		return "", "", fmt.Errorf("%s bad key capability %q", AuthzOverrideTableName, capRaw)
++	}
++	return username, CapabilityID(capRaw), nil
++}
++
++func validatePhysicalUsername(username string) error {
++	if username == "" || username != strings.TrimSpace(username) || strings.Contains(username, "|") {
++		return fmt.Errorf("username must be non-empty and must not contain '|'")
++	}
++	return nil
++}
++
++func subjectIDFromUsername(username string) string {
++	return subjectIDPrefix + username
++}
++
++func usernameFromSubjectID(subjectID string) string {
++	return strings.TrimPrefix(subjectID, subjectIDPrefix)
++}
++
++func rejectUnknownFields(table, key string, fields map[string]string, allowed map[string]struct{}) error {
++	for name := range fields {
++		if _, ok := allowed[name]; !ok {
++			return fmt.Errorf("%s %s has unknown field %q", table, key, name)
++		}
++	}
++	return nil
++}
++
++func parseRoleIDs(username string, fields map[string]string) ([]RoleID, error) {
++	value := db.Value{Field: fields}
++	var raw []string
++	if _, ok := fields["role_ids@"]; ok {
++		raw = value.GetList("role_ids")
++	} else {
++		if fields["role_ids"] == "" {
++			return nil, fmt.Errorf("%s %q has empty role_ids", AuthzSubjectTableName, username)
++		}
++		raw = strings.Split(fields["role_ids"], ",")
++	}
++	roles := make([]RoleID, 0, len(raw))
++	for _, item := range raw {
++		item = strings.TrimSpace(item)
++		if item == "" {
++			return nil, fmt.Errorf("%s %q has illegal empty role", AuthzSubjectTableName, username)
++		}
++		roles = append(roles, RoleID(item))
++	}
++	return roles, nil
++}
++
++func parseChannel(username, field, raw string) (Effect, error) {
++	if raw != string(EffectAllow) && raw != string(EffectDeny) {
++		return "", fmt.Errorf("%s %q has illegal %s %q", AuthzSubjectTableName, username, field, raw)
++	}
++	return Effect(raw), nil
++}
++
++func parseEffect(key, raw string) (Effect, error) {
++	if raw != string(EffectAllow) && raw != string(EffectDeny) {
++		return "", fmt.Errorf("%s %s has illegal effect %q", AuthzOverrideTableName, key, raw)
++	}
++	return Effect(raw), nil
++}
+diff --git a/translib/authorization/configdb_source_test.go b/translib/authorization/configdb_source_test.go
+new file mode 100644
+index 0000000..188c676
+--- /dev/null
++++ b/translib/authorization/configdb_source_test.go
+@@ -0,0 +1,418 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++import (
++	"fmt"
++	"strings"
++	"testing"
++
++	"github.com/Azure/sonic-mgmt-common/translib/db"
++)
++
++type fakeTables struct {
++	subjects  []TableRow
++	overrides []TableRow
++	err       error
++	calls     []db.TableSpec
++}
++
++func (f *fakeTables) GetTable(ts *db.TableSpec) ([]TableRow, error) {
++	if ts != nil {
++		f.calls = append(f.calls, *ts)
++	}
++	if f.err != nil {
++		return nil, f.err
++	}
++	if ts == nil {
++		return nil, fmt.Errorf("nil table spec")
++	}
++	switch ts.Name {
++	case AuthzSubjectTableName:
++		return f.subjects, nil
++	case AuthzOverrideTableName:
++		return f.overrides, nil
++	default:
++		return nil, fmt.Errorf("unexpected table %s", ts.Name)
++	}
++}
++
++type fakeChecker struct {
++	missing map[string]error
++	seen    []string
++}
++
++func (c *fakeChecker) AccountExists(username string) error {
++	c.seen = append(c.seen, username)
++	if c.missing == nil {
++		return nil
++	}
++	if err, ok := c.missing[username]; ok {
++		return err
++	}
++	return nil
++}
++
++type recordingPublisher struct {
++	calls int
++	last  *PolicySnapshot
++	err   error
++}
++
++func (p *recordingPublisher) PublishSnapshot(snapshot *PolicySnapshot) error {
++	p.calls++
++	p.last = snapshot
++	return p.err
++}
++
++func testBootstrapBinding() *BootstrapBinding {
++	return &BootstrapBinding{
++		SubjectID:      "local|default|admin",
++		Username:       "admin",
++		DefaultRoles:   []RoleID{RoleAdmin},
++		ConsoleAllowed: true,
++		SSHCLIAllowed:  true,
++		SourceVersion:  "p0-v1",
++	}
++}
++
++func adminSubjectRow() TableRow {
++	return TableRow{
++		Key: db.Key{Comp: []string{"admin"}},
++		Fields: map[string]string{
++			"role_ids@": "builtin:admin",
++			"console":   "allow",
++			"ssh_cli":   "allow",
++		},
++	}
++}
++
++func testConfigDBLoader(tables *fakeTables, checker LocalAccountChecker, pub *recordingPublisher) *ConfigDBPolicyLoader {
++	if checker == nil {
++		checker = &fakeChecker{}
++	}
++	return &ConfigDBPolicyLoader{
++		Tables:       tables,
++		Checker:      checker,
++		Bootstrap:    testBootstrapBinding(),
++		Catalog:      NewCatalog(),
++		RoleCatalog:  NewRoleCatalog(),
++		EntryCatalog: NewEntryMappingCatalog(),
++		RuleCatalog:  NewSystemRuleCatalog(),
++		Publisher:    pub,
++	}
++}
++
++func TestConfigDBPolicyLoader_RejectsNilChecker(t *testing.T) {
++	pub := &recordingPublisher{}
++	loader := testConfigDBLoader(&fakeTables{subjects: []TableRow{adminSubjectRow()}}, nil, pub)
++	loader.Checker = nil
++	if _, err := loader.LoadAndPublish(); err == nil || !strings.Contains(err.Error(), "local account checker") {
++		t.Fatalf("err=%v", err)
++	}
++	if pub.calls != 0 {
++		t.Fatalf("publish must not run, calls=%d", pub.calls)
++	}
++}
++
++func TestConfigDBPolicyLoader_Success(t *testing.T) {
++	tables := &fakeTables{
++		subjects: []TableRow{adminSubjectRow()},
++		overrides: []TableRow{{
++			Key:    db.Key{Comp: []string{"admin", "diagnostics.ping.execute"}},
++			Fields: map[string]string{"effect": "deny"},
++		}},
++	}
++	checker := &fakeChecker{}
++	pub := &recordingPublisher{}
++	loader := testConfigDBLoader(tables, checker, pub)
++
++	snapshot, err := loader.LoadAndPublish()
++	if err != nil {
++		t.Fatalf("LoadAndPublish: %v", err)
++	}
++	if pub.calls != 1 || pub.last == nil || snapshot == nil {
++		t.Fatalf("publish calls=%d snapshot=%v", pub.calls, snapshot)
++	}
++
++	if len(tables.calls) != 2 {
++		t.Fatalf("GetTable calls=%d, want 2", len(tables.calls))
++	}
++	if tables.calls[0].Name != AuthzSubjectTableName || tables.calls[0].CompCt != 1 {
++		t.Errorf("subject spec=%+v", tables.calls[0])
++	}
++	if tables.calls[1].Name != AuthzOverrideTableName || tables.calls[1].CompCt != 2 {
++		t.Errorf("override spec=%+v", tables.calls[1])
++	}
++
++	policy := snapshot.Subjects["local|default|admin"]
++	if policy == nil || len(policy.RoleIDs) != 1 || policy.RoleIDs[0] != RoleAdmin {
++		t.Fatalf("compiled policy=%+v", policy)
++	}
++	if policy.Overrides[CapabilityDiagnosticsPingExecute] != EffectDeny {
++		t.Errorf("override=%v", policy.Overrides)
++	}
++	if len(checker.seen) == 0 {
++		t.Fatal("checker must run when non-nil")
++	}
++}
++
++func TestConfigDBPolicyLoader_RejectsBadKey(t *testing.T) {
++	tests := []struct {
++		name      string
++		subjects  []TableRow
++		overrides []TableRow
++	}{
++		{
++			name:     "subject extra component kept in username",
++			subjects: []TableRow{{Key: db.Key{Comp: []string{"admin|extra"}}, Fields: adminSubjectRow().Fields}},
++		},
++		{
++			name:     "subject two components",
++			subjects: []TableRow{{Key: db.Key{Comp: []string{"admin", "extra"}}, Fields: adminSubjectRow().Fields}},
++		},
++		{
++			name:     "override missing capability",
++			subjects: []TableRow{adminSubjectRow()},
++			overrides: []TableRow{{
++				Key:    db.Key{Comp: []string{"admin"}},
++				Fields: map[string]string{"effect": "deny"},
++			}},
++		},
++		{
++			name:     "override empty capability",
++			subjects: []TableRow{adminSubjectRow()},
++			overrides: []TableRow{{
++				Key:    db.Key{Comp: []string{"admin", ""}},
++				Fields: map[string]string{"effect": "deny"},
++			}},
++		},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			pub := &recordingPublisher{}
++			loader := testConfigDBLoader(&fakeTables{subjects: tc.subjects, overrides: tc.overrides}, nil, pub)
++			if _, err := loader.LoadAndPublish(); err == nil {
++				t.Fatal("expected bad key error")
++			}
++			if pub.calls != 0 {
++				t.Fatalf("publish must not run on bad key, calls=%d", pub.calls)
++			}
++		})
++	}
++}
++
++func TestConfigDBPolicyLoader_RejectsOrphanOverride(t *testing.T) {
++	pub := &recordingPublisher{}
++	loader := testConfigDBLoader(&fakeTables{
++		subjects: []TableRow{adminSubjectRow()},
++		overrides: []TableRow{{
++			Key:    db.Key{Comp: []string{"operator", "diagnostics.ping.execute"}},
++			Fields: map[string]string{"effect": "deny"},
++		}},
++	}, nil, pub)
++	_, err := loader.LoadAndPublish()
++	if err == nil || !strings.Contains(err.Error(), "orphan override") {
++		t.Fatalf("err=%v", err)
++	}
++	if pub.calls != 0 {
++		t.Fatalf("publish must not run, calls=%d", pub.calls)
++	}
++}
++
++func TestConfigDBPolicyLoader_CheckerFailClose(t *testing.T) {
++	pub := &recordingPublisher{}
++	checker := &fakeChecker{missing: map[string]error{"admin": fmt.Errorf("no such user")}}
++	loader := testConfigDBLoader(&fakeTables{subjects: []TableRow{adminSubjectRow()}}, checker, pub)
++	_, err := loader.LoadAndPublish()
++	if err == nil || !strings.Contains(err.Error(), "local account") {
++		t.Fatalf("err=%v", err)
++	}
++	if pub.calls != 0 {
++		t.Fatalf("publish must not run when checker fails, calls=%d", pub.calls)
++	}
++}
++
++func TestConfigDBPolicyLoader_CheckerChecksBootstrapUsername(t *testing.T) {
++	pub := &recordingPublisher{}
++	checker := &fakeChecker{missing: map[string]error{"admin": fmt.Errorf("bootstrap missing")}}
++	loader := testConfigDBLoader(&fakeTables{subjects: nil}, checker, pub)
++	_, err := loader.LoadAndPublish()
++	if err == nil || !strings.Contains(err.Error(), `"admin"`) {
++		t.Fatalf("bootstrap username must be checked, err=%v", err)
++	}
++	if pub.calls != 0 {
++		t.Fatalf("publish must not run, calls=%d", pub.calls)
++	}
++}
++
++func TestConfigDBPolicyLoader_BootstrapMerge(t *testing.T) {
++	// CONFIG_DB tries to strip the bootstrap admin lower bound.
++	row := TableRow{
++		Key: db.Key{Comp: []string{"admin"}},
++		Fields: map[string]string{
++			"role_ids@": "builtin:operator",
++			"console":   "deny",
++			"ssh_cli":   "deny",
++		},
++	}
++	pub := &recordingPublisher{}
++	loader := testConfigDBLoader(&fakeTables{subjects: []TableRow{row}}, nil, pub)
++	snapshot, err := loader.LoadAndPublish()
++	if err != nil {
++		t.Fatalf("LoadAndPublish: %v", err)
++	}
++	if pub.calls != 1 {
++		t.Fatalf("publish calls=%d", pub.calls)
++	}
++
++	loaded := snapshot.Subjects["local|default|admin"]
++	if loaded == nil {
++		t.Fatal("expected compiled CONFIG_DB subject")
++	}
++	merged, err := MergeWithConfigDBPolicy(testBootstrapBinding(), loaded, NewSystemRuleCatalog())
++	if err != nil {
++		t.Fatalf("MergeWithConfigDBPolicy: %v", err)
++	}
++	hasAdmin := false
++	for _, roleID := range merged.RoleIDs {
++		if roleID == RoleAdmin {
++			hasAdmin = true
++		}
++	}
++	if !hasAdmin || merged.Console != EffectAllow || merged.SSHCLI != EffectAllow {
++		t.Fatalf("bootstrap lower bound lost: %+v", merged)
++	}
++}
++
++func TestConfigDBPolicyLoader_PublishFailure(t *testing.T) {
++	pub := &recordingPublisher{err: fmt.Errorf("store full")}
++	loader := testConfigDBLoader(&fakeTables{subjects: []TableRow{adminSubjectRow()}}, nil, pub)
++	_, err := loader.LoadAndPublish()
++	if err == nil || !strings.Contains(err.Error(), "publish snapshot") {
++		t.Fatalf("err=%v", err)
++	}
++	if pub.calls != 1 {
++		t.Fatalf("publish must be attempted once, calls=%d", pub.calls)
++	}
++}
++
++func TestConfigDBPolicyLoader_ReadError(t *testing.T) {
++	pub := &recordingPublisher{}
++	loader := testConfigDBLoader(&fakeTables{err: fmt.Errorf("redis down")}, nil, pub)
++	if _, err := loader.LoadAndPublish(); err == nil {
++		t.Fatal("expected db read error")
++	}
++	if pub.calls != 0 {
++		t.Fatalf("publish must not run on db error, calls=%d", pub.calls)
++	}
++}
++
++func TestConfigDBPolicyLoader_RejectsStrictFieldErrors(t *testing.T) {
++	tests := []struct {
++		name     string
++		subjects []TableRow
++	}{
++		{
++			name: "unknown field",
++			subjects: []TableRow{{
++				Key: db.Key{Comp: []string{"admin"}},
++				Fields: map[string]string{
++					"role_ids@": "builtin:admin",
++					"console":   "allow",
++					"ssh_cli":   "allow",
++					"extra":     "1",
++				},
++			}},
++		},
++		{
++			name: "missing console",
++			subjects: []TableRow{{
++				Key: db.Key{Comp: []string{"admin"}},
++				Fields: map[string]string{
++					"role_ids@": "builtin:admin",
++					"ssh_cli":   "allow",
++				},
++			}},
++		},
++		{
++			name: "empty roles",
++			subjects: []TableRow{{
++				Key: db.Key{Comp: []string{"admin"}},
++				Fields: map[string]string{
++					"role_ids@": "",
++					"console":   "allow",
++					"ssh_cli":   "allow",
++				},
++			}},
++		},
++		{
++			name: "illegal role",
++			subjects: []TableRow{{
++				Key: db.Key{Comp: []string{"admin"}},
++				Fields: map[string]string{
++					"role_ids@": "custom:role",
++					"console":   "allow",
++					"ssh_cli":   "allow",
++				},
++			}},
++		},
++		{
++			name: "illegal channel",
++			subjects: []TableRow{{
++				Key: db.Key{Comp: []string{"admin"}},
++				Fields: map[string]string{
++					"role_ids@": "builtin:admin",
++					"console":   "inherit",
++					"ssh_cli":   "allow",
++				},
++			}},
++		},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			pub := &recordingPublisher{}
++			loader := testConfigDBLoader(&fakeTables{subjects: tc.subjects}, nil, pub)
++			if _, err := loader.LoadAndPublish(); err == nil {
++				t.Fatal("expected validation error")
++			}
++			if pub.calls != 0 {
++				t.Fatalf("publish must not run, calls=%d", pub.calls)
++			}
++		})
++	}
++}
++
++func TestConfigDBPolicyLoader_RejectsIllegalOverrideEffect(t *testing.T) {
++	pub := &recordingPublisher{}
++	loader := testConfigDBLoader(&fakeTables{
++		subjects: []TableRow{adminSubjectRow()},
++		overrides: []TableRow{{
++			Key:    db.Key{Comp: []string{"admin", "diagnostics.ping.execute"}},
++			Fields: map[string]string{"effect": "inherit"},
++		}},
++	}, nil, pub)
++	if _, err := loader.LoadAndPublish(); err == nil {
++		t.Fatal("expected illegal effect")
++	}
++	if pub.calls != 0 {
++		t.Fatalf("publish must not run, calls=%d", pub.calls)
++	}
++}
+diff --git a/translib/authorization/entry_mapping.go b/translib/authorization/entry_mapping.go
+index 69fbbe6..de69ed6 100644
+--- a/translib/authorization/entry_mapping.go
++++ b/translib/authorization/entry_mapping.go
+@@ -214,7 +214,7 @@ func NewEntryMappingCatalog() *EntryMappingCatalog {
+ 	register(&EntryMapping{
+ 		EntryID:        "restconf.authorization.self-effective",
+ 		EntryType:      EntryTypeRESTCONF,
+-		Selector:       "/sonic-authorization:authorization/state/self-effective-permissions",
++		Selector:       "/sonic-authorization:sonic-authorization/authorization/state/self-effective-permissions",
+ 		ProtocolOp:     "GET",
+ 		AllowedFields:  []string{"capability", "effect", "source-type"},
+ 		ScopeParserID:  "self-only",
+@@ -262,7 +262,7 @@ func NewEntryMappingCatalog() *EntryMappingCatalog {
+ 	register(&EntryMapping{
+ 		EntryID:        "gnmi.authorization.self-effective",
+ 		EntryType:      EntryTypeGNMI,
+-		Selector:       "/sonic-authorization:authorization/state/self-effective-permissions",
++		Selector:       "/sonic-authorization:sonic-authorization/authorization/state/self-effective-permissions",
+ 		ProtocolOp:     "Get",
+ 		AllowedFields:  []string{"capability", "effect", "source-type"},
+ 		ScopeParserID:  "self-only",

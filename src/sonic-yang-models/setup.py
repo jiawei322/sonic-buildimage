@@ -14,6 +14,7 @@ with open('README.rst') as readme_file:
 yang_files = [
     'sonic-acl.yang',
     'sonic-auto_techsupport.yang',
+    'sonic-authorization.yang',
     'sonic-bgp-bbr.yang',
     'sonic-banner.yang',
     'sonic-bgp-common.yang',

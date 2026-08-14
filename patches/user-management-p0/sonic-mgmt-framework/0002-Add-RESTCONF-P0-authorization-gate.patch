@@ -1,7 +1,7 @@
 From 3eba2ec76ac30d93e8b46231e5229a5c4fbffdad Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Thu, 13 Aug 2026 14:10:42 +0800
-Subject: [PATCH 2/3] Add RESTCONF P0 authorization gate
+Subject: [PATCH 2/4] Add RESTCONF P0 authorization gate
 
 ---
  rest/main/main.go                   |  10 +-
@@ -1983,6 +1983,3 @@ index 0000000..a992fce
 +		t.Errorf("got %q", got)
 +	}
 +}
--- 
-2.47.3
-

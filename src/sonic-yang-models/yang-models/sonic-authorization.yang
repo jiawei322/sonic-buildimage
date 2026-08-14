@@ -1,0 +1,164 @@
+
+//filename:  sonic-authorization.yang
+module sonic-authorization {
+    yang-version 1.1;
+    namespace "http://github.com/sonic-net/sonic-authorization";
+    prefix saz;
+
+    organization
+        "SONiC";
+
+    contact
+        "SONiC";
+
+    description
+        "SONiC authorization YANG model.
+
+         Physical ConfigDB keys are pipe-delimited components:
+         AUTHZ_SUBJECT uses the single key 'username';
+         AUTHZ_OVERRIDE uses the composite key 'username|capability_id';
+         AUTHZ_META uses the singleton key 'global'.
+         The logical subject_id is synthesized by the loader and is not
+         stored in the database.";
+
+    revision 2025-05-01 {
+        description
+            "Initial revision.";
+    }
+
+    typedef allow-deny {
+        type enumeration {
+            enum allow {
+                description "Grant the capability to the subject.";
+            }
+            enum deny {
+                description "Deny the capability to the subject.";
+            }
+        }
+        description "Allow/deny decision value.";
+    }
+
+    container sonic-authorization {
+
+        container authorization {
+            config false;
+            description
+                "Read-only authorization state exposed to registered API
+                 entry mappings. Policy and catalog writes are not modeled
+                 here.";
+
+            container state {
+                list self-effective-permissions {
+                    key "capability";
+
+                    leaf capability {
+                        type string;
+                    }
+
+                    leaf effect {
+                        type allow-deny;
+                    }
+
+                    leaf source-type {
+                        type string;
+                    }
+                }
+            }
+        }
+
+        container AUTHZ_SUBJECT {
+            description
+                "Per-user role and transport policy.
+                 ConfigDB key: username (single key).";
+
+            list AUTHZ_SUBJECT_LIST {
+                key "username";
+
+                leaf username {
+                    type string {
+                        pattern '([^|]+)' {
+                            error-message "Username must not contain '|'";
+                            error-app-tag authz-subject-username-invalid;
+                        }
+                    }
+                    description "Login username; single physical key.";
+                }
+
+                leaf-list role_ids {
+                    type string;
+                    description "Roles assigned to the user.";
+                }
+
+                leaf console {
+                    type allow-deny;
+                    description "Console transport policy for the user.";
+                }
+
+                leaf ssh_cli {
+                    type allow-deny;
+                    description "SSH CLI transport policy for the user.";
+                }
+            }
+        }
+
+        container AUTHZ_OVERRIDE {
+            description
+                "Per-user capability override.
+                 ConfigDB key: username|capability_id (composite key).";
+
+            list AUTHZ_OVERRIDE_LIST {
+                key "username capability_id";
+
+                leaf username {
+                    type string {
+                        pattern '([^|]+)' {
+                            error-message "Username must not contain '|'";
+                            error-app-tag authz-override-username-invalid;
+                        }
+                    }
+                    description "Login username; first component of the physical key.";
+                }
+
+                leaf capability_id {
+                    type string {
+                        pattern '([^|]+)' {
+                            error-message "Capability id must not contain '|'";
+                            error-app-tag authz-override-capability-id-invalid;
+                        }
+                    }
+                    description "Capability identifier; second component of the physical key.";
+                }
+
+                leaf effect {
+                    type allow-deny;
+                    description "Override decision for the capability.";
+                }
+            }
+        }
+
+        container AUTHZ_META {
+            description
+                "Model metadata singleton.
+                 ConfigDB key: fixed value 'global'.";
+
+            list AUTHZ_META_LIST {
+                key "global";
+
+                leaf global {
+                    type string {
+                        pattern 'global' {
+                            error-message "AUTHZ_META key must be 'global'";
+                            error-app-tag authz-meta-key-invalid;
+                        }
+                    }
+                    description "Singleton physical key, fixed to 'global'.";
+                }
+
+                leaf desired_revision {
+                    type string;
+                    description "Desired revision recorded for the loader.";
+                }
+            }
+        }
+    }
+}

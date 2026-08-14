@@ -1,7 +1,7 @@
 From 0c23c439b23e2703346702c7e674a43974d6966c Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Thu, 13 Aug 2026 14:52:58 +0800
-Subject: [PATCH 3/3] Add Klish authorization IPC foundation
+Subject: [PATCH 3/4] Add Klish authorization IPC foundation
 
 ---
  klish/authipc/client.go      | 115 ++++++++++++++++
@@ -746,6 +746,3 @@ index 0000000..e770a9a
 +	}
 +	return PeerCredentials{PID: credentials.Pid, UID: credentials.Uid, GID: credentials.Gid}, nil
 +}
--- 
-2.47.3
-

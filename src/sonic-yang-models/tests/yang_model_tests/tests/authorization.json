@@ -1,0 +1,18 @@
+{
+    "AUTHZ_SUBJECT_VALID": {
+        "desc": "Verify AUTHZ_SUBJECT list with username key, role_ids leaf-list and console/ssh_cli allow-deny."
+    },
+    "AUTHZ_OVERRIDE_VALID": {
+        "desc": "Verify AUTHZ_OVERRIDE list with composite username|capability_id key and effect."
+    },
+    "AUTHZ_META_VALID": {
+        "desc": "Verify AUTHZ_META singleton list with global key and desired_revision."
+    },
+    "AUTHZ_OVERRIDE_EFFECT_INVALID": {
+        "desc": "AUTHZ_OVERRIDE invalid effect enum failure.",
+        "eStrKey": "InvalidValue",
+        "eStr": [
+            "effect"
+        ]
+    }
+}

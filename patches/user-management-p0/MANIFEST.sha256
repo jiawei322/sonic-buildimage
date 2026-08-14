@@ -2,20 +2,23 @@
 #
 # sonic-mgmt-common
 # upstream base: bb0e47d3e6eb98a27b386636da91a7bfb4ecefbc (origin/202505)
-# exported head: c81c25450202427b05f4bb908d111e80c0c32b38
-46fb9a42fce6f0bca0673fe5427caaabd1e1b201b39c533d519389ccadeec31b  sonic-mgmt-common/0001-Add-P0-unified-authorization-core.patch
-7a6d74e1aeac0ed74adecefd63b512818f26f28756df7942f2fd0e8b4c9180a1  sonic-mgmt-common/0002-Harden-bootstrap-binding-loader.patch
-55a80a013bb4cba8134e8d59464690fc062442f42ac0b362cc84f12dff34fe0d  sonic-mgmt-common/0003-Harden-policy-snapshot-validation.patch
+# exported head: 6404342d9c4b7255cb645bd706492e1d9af7b9ed
+d0b1a1f7329cb485b2496a3f34388277b037eb51e8793f4bed3911ac2c28c7b8  sonic-mgmt-common/0001-Add-P0-unified-authorization-core.patch
+05c932e9703f6fc91aef2849e83215c2c79f9e827e5aea25fbdb3d7fe01a5201  sonic-mgmt-common/0002-Harden-bootstrap-binding-loader.patch
+54692c1a5ebec17b19ea786a963c0216f0c0b4a268487ddd6f5b703917c60376  sonic-mgmt-common/0003-Harden-policy-snapshot-validation.patch
+7601492f02fa08234b93ad743b7707ccbd2ef0494a18faf2080fc0e96ff1855a  sonic-mgmt-common/0004-Add-consistent-authorization-ConfigDB-loader.patch
 
 # sonic-gnmi
 # upstream base: 9e9223d80b85134186fd256827d16c6e46485b23 (origin/202505)
-# exported head: 8314f7ca390b8c5610a921977a6b51acbbd87761
-0184c0af913d1d6123a79600d8ede979f91f6048ce51fa2761eb6ff9e8e41d32  sonic-gnmi/0001-Reject-gNMI-Subscribe-for-user-management-P0.patch
-7c653f0582d6e0e2515b8084ebc9f3d5b9e89de64a01664e8fb5acf387260e52  sonic-gnmi/0002-Add-gNMI-P0-authorization-gate.patch
+# exported head: 23d3638f3b60f971bf6f17c24d2160329096d61f
+99c9cd89960b09f15b88afc3cc47214f62bf177f3616faedf8dbfdc0901dfcd4  sonic-gnmi/0001-Reject-gNMI-Subscribe-for-user-management-P0.patch
+a325a1f710e8eda078c1450b35aa9aea9b92c99a04d7110349f1d57d5bbde063  sonic-gnmi/0002-Add-gNMI-P0-authorization-gate.patch
+313a3d935b6451ba2d394e4c1ede2c45ff5ee73fdead04b8f89c2ba725d1b84e  sonic-gnmi/0003-Fix-authorization-gNMI-selector.patch
 
 # sonic-mgmt-framework
 # upstream base: d41046ff9374ee393cf0ea62c088421f4b2870c7 (origin/202505)
-# exported head: 0c23c439b23e2703346702c7e674a43974d6966c
-aa6dd7936526851d4c731d105fd95b14188b1fcb6e598a01aad8b1d074075c6f  sonic-mgmt-framework/0001-Remove-unrestricted-Klish-system-command.patch
-8e9967ed3eb44cffaf0d26b709ac6cb8fadb7b36cc02e233402921611f918e19  sonic-mgmt-framework/0002-Add-RESTCONF-P0-authorization-gate.patch
-7cbf8c354452f716a8033632d36ff9875d79b439521eda76385c1521d03a65c5  sonic-mgmt-framework/0003-Add-Klish-authorization-IPC-foundation.patch
+# exported head: ccf859f7c80d81660a387a37162581ad6f91f721
+8d82bd0d3e7c866be34bd2e0be72d9166b7be78a518a106a828ba0c93ecd9b3b  sonic-mgmt-framework/0001-Remove-unrestricted-Klish-system-command.patch
+6bf0748fba03d66bdb4ee8304c53f3c328056d3f88213861d4046a687950cd4b  sonic-mgmt-framework/0002-Add-RESTCONF-P0-authorization-gate.patch
+4d17b24ea9dd2f52b567c147bca3f4bdff3ecae7d161043bcbd03b626ebd6d78  sonic-mgmt-framework/0003-Add-Klish-authorization-IPC-foundation.patch
+b38c30a68b297986d24133fe7a3cd75e8081ee633167e5fb03e3da26c7daf7a2  sonic-mgmt-framework/0004-Fix-authorization-RESTCONF-selector.patch

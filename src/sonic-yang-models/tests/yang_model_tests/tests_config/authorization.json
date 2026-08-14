@@ -1,0 +1,57 @@
+{
+    "AUTHZ_SUBJECT_VALID": {
+        "sonic-authorization:sonic-authorization": {
+            "sonic-authorization:AUTHZ_SUBJECT": {
+                "AUTHZ_SUBJECT_LIST": [
+                    {
+                        "username": "admin",
+                            "role_ids": [
+                            "builtin:admin",
+                            "builtin:operator"
+                        ],
+                        "console": "allow",
+                        "ssh_cli": "allow"
+                    }
+                ]
+            }
+        }
+    },
+    "AUTHZ_OVERRIDE_VALID": {
+        "sonic-authorization:sonic-authorization": {
+            "sonic-authorization:AUTHZ_OVERRIDE": {
+                "AUTHZ_OVERRIDE_LIST": [
+                    {
+                        "username": "admin",
+                        "capability_id": "config-save",
+                        "effect": "deny"
+                    }
+                ]
+            }
+        }
+    },
+    "AUTHZ_META_VALID": {
+        "sonic-authorization:sonic-authorization": {
+            "sonic-authorization:AUTHZ_META": {
+                "AUTHZ_META_LIST": [
+                    {
+                        "global": "global",
+                        "desired_revision": "2025-05-01"
+                    }
+                ]
+            }
+        }
+    },
+    "AUTHZ_OVERRIDE_EFFECT_INVALID": {
+        "sonic-authorization:sonic-authorization": {
+            "sonic-authorization:AUTHZ_OVERRIDE": {
+                "AUTHZ_OVERRIDE_LIST": [
+                    {
+                        "username": "admin",
+                        "capability_id": "config-save",
+                        "effect": "permit"
+                    }
+                ]
+            }
+        }
+    }
+}
