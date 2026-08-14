@@ -1,7 +1,7 @@
 From 55dd954b89b4b4ecee27c3c63f8015f829c169a7 Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Thu, 13 Aug 2026 15:44:13 +0800
-Subject: [PATCH 2/2] Harden bootstrap binding loader
+Subject: [PATCH 2/3] Harden bootstrap binding loader
 
 ---
  go.mod                                        |   2 +-

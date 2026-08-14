@@ -1,7 +1,7 @@
 # SONiC User Management Development Handoff
 
 Status: development handoff, not a requirements authority
-Updated: 2026-08-13
+Updated: 2026-08-14
 Target branch: `202505`
 
 ## Authority and constraints
@@ -66,6 +66,11 @@ boundary:
   mismatches, and retry behavior.
   These tests have not been run.
 
+Snapshot compilation now also rejects duplicate role IDs, override effects
+other than `allow`/`deny`, and empty or mismatched capability/role/entry/rule
+catalog versions before any immutable snapshot is built. Focused test source
+covers these validation boundaries and has not been run.
+
 ### Closed bypasses
 
 - `src/sonic-mgmt-framework/CLI/clitree/cli-xml/enable_mode.xml`: removed arbitrary `system <linux-cmd>` execution.
@@ -129,6 +134,30 @@ unwired until a separate host login/sshd/device evidence path is frozen. The
 existing IPC package is a fail-closed foundation, not a claim that the login
 chain is complete.
 
+### CONFIG_DB policy source evidence and blockers
+
+The 202505 YANG/CONFIG_DB mapping path was inspected before implementing an
+`AUTHZ_*` loader. The detailed-design table names remain candidates, and two
+representation decisions are still required:
+
+- sonic-yang-mgmt splits every Redis key on `|` and requires the resulting
+  component count to equal the YANG list-key count. A logical subject ID such
+  as `local|default|admin` therefore cannot be stored as one standard list key;
+  `AUTHZ_OVERRIDE` has the same conflict. A compatible representation would
+  persist `username` (and `username|capability-id`) and reconstruct the frozen
+  logical subject ID in the loader, but this has not been selected on the
+  user's behalf.
+- mgmt-framework intentionally mounts host `/etc` at `/host_etc`; container
+  `os/user.Lookup` resolves the container account database, not the host local
+  management account. Policy activation therefore cannot claim NSS/PAM account
+  availability until `/host_etc` parsing, a host helper, or another frozen
+  trusted account source is selected. Plain `user.Lookup` also does not prove
+  shadow lock/expiry state.
+
+No `AUTHZ_*` YANG, CONFIG_DB loader, NSS implementation, or image mount was
+added while these choices remain open. The full evidence report is retained at
+`/tmp/grok-authz-policy-loader.md` while this host remains active.
+
 ## Review history
 
 Grok completed the 202505 code-location and bypass review. Its process report is retained at `/tmp/grok-sonic-user-review.md` while this host remains active. Key verified findings:
@@ -159,6 +188,15 @@ loader uses nonblocking open before rejecting non-regular files; the focused
 test source now includes FIFO, empty path/file, username, admin-role, and
 channel cases. No tests or compilation were run as part of this review.
 
+Grok then inspected the 202505 sonic-yang-models, sonic-yang-mgmt, translib DB,
+and container account paths for the policy-source work package. Its report
+identified the standard Redis key and host-account conflicts recorded above.
+Codex limited implementation to snapshot validation that is independent of
+those open representation choices; no incomplete loader or deployment path was
+fabricated. Qoder was assigned a separate read-only image asset/mount inventory
+but produced no report after a bounded follow-up, so it is not cited as review
+or implementation evidence.
+
 ## Static verification completed
 
 - `gofmt` was applied to the authorization package.
@@ -169,6 +207,8 @@ channel cases. No tests or compilation were run as part of this review.
 - The gNMI work package passes `git diff --check`, including its new files.
 - The Klish authorization IPC package passes `git diff --check`, including its new files.
 - The bootstrap loader hardening passes `gofmt` and `git diff --check`, including
+  its new focused test source.
+- Snapshot validation hardening passes `gofmt` and `git diff --check`, including
   its new focused test source.
 - No build, `go test`, `go vet`, Python test, image build, or device validation has been run.
 
@@ -192,11 +232,13 @@ Cross-cutting open items:
 
 ## Local Git history
 
-Completed parent integration work through `c6140155e` is retained on local
+Completed parent integration work through `1a8ddcf6e` is retained on local
 branch `user-management-p0-codex` and pushed to the user's fork at
 `origin/user-management-p0-codex`:
 
 - `sonic-mgmt-common`: `7b2de0a Add P0 unified authorization core`
+- `sonic-mgmt-common`: `55dd954 Harden bootstrap binding loader`
+- `sonic-mgmt-common`: `c81c254 Harden policy snapshot validation`
 - `sonic-gnmi`: `80a473d Reject gNMI Subscribe for user management P0`
 - `sonic-gnmi`: `8314f7c Add gNMI P0 authorization gate`
 - `sonic-mgmt-framework`: `044a2d3 Remove unrestricted Klish system command`
@@ -207,9 +249,10 @@ branch `user-management-p0-codex` and pushed to the user's fork at
 - parent integration: `eb210fedc Integrate gNMI P0 authorization gate`
 - parent integration: `95094ae6a Integrate Klish authorization IPC foundation`
 - parent integration: `c6140155e Preserve user management submodule patches`
+- parent integration: `1a8ddcf6e Harden bootstrap binding integration`
 
 External repository changes are also exported under `patches/user-management-p0/`, with exact `origin/202505` base commits and SHA-256 checksums in its manifest. This is the portable source of truth for the user's internal tree where these directories are not submodules. Regenerate and commit the relevant patch series whenever a nested repository HEAD changes; never include build output or generated intermediates in that patch commit.
 
-The current commit candidate is the `sonic-mgmt-common` bootstrap loader
+The current commit candidate is `sonic-mgmt-common` snapshot validation
 hardening plus its regenerated patch series and this handoff update. Preserve
 untracked `.qoder/`.

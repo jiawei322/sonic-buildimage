@@ -1,0 +1,198 @@
+From c81c25450202427b05f4bb908d111e80c0c32b38 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Fri, 14 Aug 2026 11:46:28 +0800
+Subject: [PATCH 3/3] Harden policy snapshot validation
+
+---
+ translib/authorization/snapshot.go            |  25 ++++
+ .../authorization/snapshot_validation_test.go | 115 ++++++++++++++++++
+ 2 files changed, 140 insertions(+)
+ create mode 100644 translib/authorization/snapshot_validation_test.go
+
+diff --git a/translib/authorization/snapshot.go b/translib/authorization/snapshot.go
+index 45d2f60..5587aa7 100644
+--- a/translib/authorization/snapshot.go
++++ b/translib/authorization/snapshot.go
+@@ -121,6 +121,10 @@ func CompileSnapshot(
+ 		return nil, fmt.Errorf("all catalogs must be non-nil")
+ 	}
+ 
++	if err := validateCatalogVersions(catalog, roleCatalog, entryCatalog, ruleCatalog); err != nil {
++		return nil, fmt.Errorf("validation failed: %w", err)
++	}
++
+ 	if err := validateSubjects(subjects, catalog, roleCatalog, ruleCatalog); err != nil {
+ 		return nil, fmt.Errorf("validation failed: %w", err)
+ 	}
+@@ -156,6 +160,19 @@ func isLocalSubjectID(subjectID string) bool {
+ 	return strings.HasPrefix(subjectID, prefix) && len(subjectID) > len(prefix)
+ }
+ 
++func validateCatalogVersions(
++	catalog *Catalog,
++	roleCatalog *RoleCatalog,
++	entryCatalog *EntryMappingCatalog,
++	ruleCatalog *SystemRuleCatalog,
++) error {
++	c, r, e, s := catalog.Version, roleCatalog.Version, entryCatalog.Version, ruleCatalog.Version
++	if c == "" || r == "" || e == "" || s == "" || r != c || e != c || s != c {
++		return fmt.Errorf("catalog versions must be equal and non-empty: catalog=%q roles=%q entries=%q rules=%q", c, r, e, s)
++	}
++	return nil
++}
++
+ func validateSubjects(subjects map[string]*SubjectPolicy, catalog *Catalog, roleCatalog *RoleCatalog, ruleCatalog *SystemRuleCatalog) error {
+ 	for subjectID, policy := range subjects {
+ 		if !isLocalSubjectID(subjectID) {
+@@ -174,6 +191,7 @@ func validateSubjects(subjects map[string]*SubjectPolicy, catalog *Catalog, role
+ 			return fmt.Errorf("subject %s must bind at least one builtin role", subjectID)
+ 		}
+ 
++		seenRoles := make(map[RoleID]struct{}, len(policy.RoleIDs))
+ 		for _, roleID := range policy.RoleIDs {
+ 			if !IsBuiltinRole(roleID) {
+ 				return fmt.Errorf("subject %s has non-builtin role %s", subjectID, roleID)
+@@ -181,12 +199,19 @@ func validateSubjects(subjects map[string]*SubjectPolicy, catalog *Catalog, role
+ 			if _, ok := roleCatalog.GetRole(roleID); !ok {
+ 				return fmt.Errorf("subject %s references unknown role %s", subjectID, roleID)
+ 			}
++			if _, dup := seenRoles[roleID]; dup {
++				return fmt.Errorf("subject %s has duplicate role %s", subjectID, roleID)
++			}
++			seenRoles[roleID] = struct{}{}
+ 		}
+ 
+ 		for capID, effect := range policy.Overrides {
+ 			if _, ok := catalog.GetCapability(capID); !ok {
+ 				return fmt.Errorf("subject %s override references unknown capability %s", subjectID, capID)
+ 			}
++			if effect != EffectAllow && effect != EffectDeny {
++				return fmt.Errorf("subject %s override effect for %s must be allow or deny", subjectID, capID)
++			}
+ 
+ 			if effect == EffectAllow && ruleCatalog.IsProtected(capID) {
+ 				return fmt.Errorf("subject %s cannot allow protected capability %s", subjectID, capID)
+diff --git a/translib/authorization/snapshot_validation_test.go b/translib/authorization/snapshot_validation_test.go
+new file mode 100644
+index 0000000..ab01f0f
+--- /dev/null
++++ b/translib/authorization/snapshot_validation_test.go
+@@ -0,0 +1,115 @@
++////////////////////////////////////////////////////////////////////////////////
++//                                                                            //
++//  Copyright 2026 Broadcom. The term Broadcom refers to Broadcom Inc. and/or //
++//  its subsidiaries.                                                         //
++//                                                                            //
++//  Licensed under the Apache License, Version 2.0 (the "License");           //
++//  you may not use this file except in compliance with the License.          //
++//  You may obtain a copy of the License at                                   //
++//                                                                            //
++//     http://www.apache.org/licenses/LICENSE-2.0                             //
++//                                                                            //
++//  Unless required by applicable law or agreed to in writing, software       //
++//  distributed under the License is distributed on an "AS IS" BASIS,         //
++//  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  //
++//  See the License for the specific language governing permissions and       //
++//  limitations under the License.                                            //
++//                                                                            //
++////////////////////////////////////////////////////////////////////////////////
++
++package authorization
++
++import (
++	"strings"
++	"testing"
++)
++
++func validCompileSubjects() map[string]*SubjectPolicy {
++	return map[string]*SubjectPolicy{
++		"local|default|admin": {
++			SubjectID: "local|default|admin",
++			RoleIDs:   []RoleID{RoleAdmin},
++			Overrides: map[CapabilityID]Effect{
++				CapabilityDiagnosticsPingExecute: EffectDeny,
++			},
++			Console: EffectAllow,
++			SSHCLI:  EffectAllow,
++		},
++	}
++}
++
++func TestCompileSnapshot_RejectsDuplicateRoleID(t *testing.T) {
++	subjects := validCompileSubjects()
++	subjects["local|default|admin"].RoleIDs = []RoleID{RoleAdmin, RoleNetAdmin, RoleAdmin}
++
++	_, err := CompileSnapshot(NewCatalog(), NewRoleCatalog(), NewEntryMappingCatalog(), NewSystemRuleCatalog(), subjects)
++	if err == nil {
++		t.Fatal("expected compile error for duplicate role ID")
++	}
++	if !strings.Contains(err.Error(), "duplicate role") {
++		t.Errorf("error should mention duplicate role, got %v", err)
++	}
++}
++
++func TestCompileSnapshot_RejectsInvalidOverrideEffect(t *testing.T) {
++	tests := []struct {
++		name   string
++		effect Effect
++	}{
++		{name: "empty", effect: ""},
++		{name: "inherit", effect: "inherit"},
++		{name: "maybe", effect: "maybe"},
++	}
++	for _, tc := range tests {
++		t.Run(tc.name, func(t *testing.T) {
++			subjects := validCompileSubjects()
++			subjects["local|default|admin"].Overrides = map[CapabilityID]Effect{
++				CapabilityDiagnosticsPingExecute: tc.effect,
++			}
++			_, err := CompileSnapshot(NewCatalog(), NewRoleCatalog(), NewEntryMappingCatalog(), NewSystemRuleCatalog(), subjects)
++			if err == nil {
++				t.Fatalf("expected compile error for override effect %q", tc.effect)
++			}
++			if !strings.Contains(err.Error(), "must be allow or deny") {
++				t.Errorf("error should mention allow or deny, got %v", err)
++			}
++		})
++	}
++}
++
++func TestCompileSnapshot_RejectsEmptyCatalogVersion(t *testing.T) {
++	catalog := NewCatalog()
++	catalog.Version = ""
++	_, err := CompileSnapshot(catalog, NewRoleCatalog(), NewEntryMappingCatalog(), NewSystemRuleCatalog(), validCompileSubjects())
++	if err == nil {
++		t.Fatal("expected compile error for empty catalog version")
++	}
++	if !strings.Contains(err.Error(), "catalog versions must be equal and non-empty") {
++		t.Errorf("error should mention catalog versions, got %v", err)
++	}
++}
++
++func TestCompileSnapshot_RejectsMismatchedCatalogVersions(t *testing.T) {
++	roleCatalog := NewRoleCatalog()
++	roleCatalog.Version = "p0-v2"
++	_, err := CompileSnapshot(NewCatalog(), roleCatalog, NewEntryMappingCatalog(), NewSystemRuleCatalog(), validCompileSubjects())
++	if err == nil {
++		t.Fatal("expected compile error for mismatched catalog versions")
++	}
++	if !strings.Contains(err.Error(), "catalog versions must be equal and non-empty") {
++		t.Errorf("error should mention catalog versions, got %v", err)
++	}
++}
++
++func TestCompileSnapshot_AcceptsMatchingNonEmptyCatalogVersions(t *testing.T) {
++	snapshot, err := CompileSnapshot(NewCatalog(), NewRoleCatalog(), NewEntryMappingCatalog(), NewSystemRuleCatalog(), validCompileSubjects())
++	if err != nil {
++		t.Fatalf("CompileSnapshot failed: %v", err)
++	}
++	if snapshot.CatalogVersion == "" {
++		t.Fatal("compiled snapshot catalog version must be non-empty")
++	}
++	if snapshot.CatalogVersion != NewCatalog().Version {
++		t.Errorf("compiled catalog version = %q, want %q", snapshot.CatalogVersion, NewCatalog().Version)
++	}
++}
+-- 
+2.47.3
+
